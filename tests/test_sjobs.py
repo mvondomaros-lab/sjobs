@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 import click
 from click.testing import CliRunner
+from rich.text import Text
 
 from sjobs import sjobs
 
@@ -40,11 +41,16 @@ def script_output(squeue=SNAPSHOT, sshare=SSHARE, sprio=SPRIO, homes=("/home/a",
     return "".join(lines)
 
 
-def fit_table(name, jobs, show_user=False, columns=()):
-    """A plain-text stand-in for the view's table, two spaces around cells."""
-    fields = sjobs.category_fields(name, show_user, columns)
-    jobs = sjobs.sort_jobs(name, jobs)
+def fit_table(name, jobs, columns=(), available=None):
+    """A plain-text stand-in for the view's table, two spaces around cells.
+
+    With `available`, columns are fitted to that width as in the view.
+    """
+    jobs = sjobs.category_rows(name, jobs)
+    fields = sjobs.shown_fields(sjobs.category_fields(name, columns), jobs)
     widths = sjobs.fit_widths(fields, jobs)
+    if available is not None:
+        fields, widths, _dropped = sjobs.fit_columns(fields, widths, available)
     rows = [[header for _key, header in fields]] + [
         [sjobs.cell(job, key, widths) for key, _header in fields] for job in jobs
     ]
@@ -57,10 +63,13 @@ def fit_table(name, jobs, show_user=False, columns=()):
     )
 
 
-def summary_text(snapshot, host=None, now=NOW, show_user=False):
-    """The summary text the view shows above the tables."""
+def summary_text(snapshot, host=None, now=NOW, scope="my jobs", own=None):
+    """The header, attention and note lines the view shows above the tables."""
     grouped = sjobs.group_jobs(snapshot["jobs"])
-    return sjobs.render_summary(grouped, snapshot, host, now, show_user).plain
+    lines = [sjobs.render_header(grouped, host, scope)]
+    lines += sjobs.attention_lines(grouped, now, own=own)
+    lines += sjobs.render_notes(grouped, snapshot)
+    return "\n".join(line.plain for line in lines)
 
 
 def script_of(command):
@@ -415,9 +424,9 @@ class TimeTests(unittest.TestCase):
     def test_durations(self):
         for seconds, expected in (
             (None, ""),
-            (0, "0m"),
-            (-5, "0m"),
-            (59, "0m"),
+            (0, "<1m"),
+            (-5, "<1m"),
+            (59, "<1m"),
             (45 * 60, "45m"),
             (3 * 3600 + 12 * 60, "3h12m"),
             (28 * 3600, "1d04h"),
@@ -445,9 +454,9 @@ class TimeTests(unittest.TestCase):
         self.assertEqual(sjobs.format_age(None, NOW), "")
 
     def test_progress_bar(self):
-        self.assertEqual(sjobs.progress_bar(0.3), "━━━───────  30%")
-        self.assertEqual(sjobs.progress_bar(1.5), "━━━━━━━━━━ 100%")
-        self.assertEqual(sjobs.progress_bar(-1), "──────────   0%")
+        self.assertEqual(sjobs.progress_bar(0.3), "━━━───────")
+        self.assertEqual(sjobs.progress_bar(1.5), "━━━━━━━━━━")
+        self.assertEqual(sjobs.progress_bar(-1), "──────────")
 
     def test_time_limits(self):
         self.assertEqual(sjobs.time_limit_seconds(60), 3600)
@@ -543,14 +552,16 @@ class JobTests(unittest.TestCase):
         self.assertEqual(running["name"], "md run")
         self.assertEqual(running["user"], "alice")
         self.assertEqual(running["elapsed"], "6h00m")
-        self.assertEqual(running["progress"], "━━━━━───── 50%".replace(" ", "  "))
+        self.assertEqual(running["progress"], "━━━━━───── 6h00m")
+        self.assertEqual(running["resources"], "16c 16G A100·80GB")
         self.assertEqual(running["time_left"], "6h00m")
         self.assertEqual(running["_cpus"], 16)
         self.assertEqual(running["_gpus"], 1)
         self.assertEqual(queued["waiting"], "1h56m")
         self.assertEqual(queued["mem"], "")
         self.assertEqual(running["mem"], "16G")
-        self.assertEqual(queued["est_start"], "in 1h00m")
+        self.assertEqual(queued["est_start"], "~" + sjobs.format_when(1794485619, NOW))
+        self.assertEqual(queued["_est_start_in"], "in 1h00m")
         self.assertEqual(queued["est_start_at"], sjobs.format_when(1794485619, NOW))
         self.assertEqual((running["glyph"], queued["glyph"]), ("●", "○"))
         # sprio's best partition wins over squeue's own priority.
@@ -585,7 +596,7 @@ class JobTests(unittest.TestCase):
         )
         self.assertEqual(
             (unlimited["elapsed"], unlimited["progress"], unlimited["time_left"]),
-            ("1h00m", "", "unlimited"),
+            ("1h00m", "no limit", "unlimited"),
         )
         bare = sjobs.normalize_job({"job_state": ["RUNNING"]}, now=NOW)
         self.assertEqual((bare["elapsed"], bare["time_left"]), ("", ""))
@@ -835,16 +846,40 @@ class RenderTests(unittest.TestCase):
         self.assertIn("n" * (sjobs.MAX_NAME_WIDTH - 1) + "…", fit_table("OTHER", [job]))
         self.assertNotIn("n" * sjobs.MAX_NAME_WIDTH, fit_table("OTHER", [job]))
 
-    def test_user_column_only_when_requested(self):
-        job = sjobs.normalize_job({"job_id": 1, "name": "x", "user_name": "bob"})
-        self.assertNotIn("User", fit_table("RUNNING", [job]))
-        table = fit_table("RUNNING", [job], show_user=True)
-        header = table.splitlines()[0].split()
-        self.assertEqual(header[:4], ["Job", "ID", "Name", "User"])
-        self.assertIn("bob", table)
+    def test_empty_columns_are_hidden(self):
+        job = sjobs.normalize_job({"job_id": 1, "name": "x"}, now=NOW)
+        header = fit_table("OTHER", [job]).splitlines()[0].split()
+        # Nothing to show in Outcome, Ran, Ended or Note: only name and ID.
+        self.assertEqual(header, ["Name", "ID"])
+
+    def test_narrow_windows_drop_the_least_useful_columns(self):
+        job = sjobs.normalize_job(
+            {
+                "job_id": 1,
+                "name": "relax",
+                "job_state": ["PENDING"],
+                "state_reason": "PartitionTimeLimit",
+                "submit_time": NOW - 3600,
+                "time_limit": 600,
+                "cpus": 4,
+                "tres_req_str": "cpu=4,mem=8G",
+            },
+            now=NOW,
+        )
+        wide = fit_table("PENDING", [job], available=200).splitlines()[0].split()
+        self.assertEqual(wide, ["Name", "Resources", "Limit", "Waited", "Why", "ID"])
+        narrow = fit_table("PENDING", [job], available=70).splitlines()[0].split()
+        self.assertEqual(narrow, ["Name", "Resources", "Why"])
+        fields = sjobs.category_fields("PENDING")
+        widths = sjobs.fit_widths(fields, [job])
+        kept, _widths, dropped = sjobs.fit_columns(fields, widths, 30)
+        self.assertEqual([key for key, _ in kept][:2], ["glyph", "title"])
+        self.assertIn("reason", [key for key, _ in kept])
+        self.assertIn("ID", dropped)
 
     def test_cwd_and_nodes_columns_are_opt_in(self):
         job = self.running(1, 100, cwd="/x/somewhere")
+        job["partition"] = "gpu"
         job["nodes"] = "gpu07"
         hidden = fit_table("RUNNING", [job])
         self.assertNotIn("Path", hidden)
@@ -863,14 +898,27 @@ class RenderTests(unittest.TestCase):
             "problems": {"sshare": None, "sprio": None},
         }
         frame = click.unstyle(summary_text(snapshot, "cluster", NOW))
-        first = frame.splitlines()[0]
-        self.assertIn("sjobs  cluster", first)
-        self.assertIn(
-            "● 1 running 16 CPUs · 16G · 1 GPU   ○ 2 pending   · 1 finished", first
+        self.assertEqual(
+            frame.splitlines()[0], "cluster · my jobs   using 16 CPUs · 16G · 1 GPU"
         )
-        self.assertIn("fair share 0.016 low", first)
-        shown = summary_text(snapshot, "cluster", NOW, show_user=True)
-        self.assertIn("fair share 0.016", click.unstyle(shown))
+        # Fair share is a word in the header; its meaning is in the details.
+        note = sjobs.fairshare_note(snapshot["shares"]).plain
+        self.assertEqual(note, "fair share low")
+        grouped = sjobs.group_jobs(snapshot["jobs"])
+        header = sjobs.render_header(grouped, "c", "my jobs", snapshot["shares"])
+        self.assertEqual(
+            header.plain, "c · my jobs   using 16 CPUs · 16G · 1 GPU · fair share low"
+        )
+        share = snapshot["shares"][0]
+        mine = {"user": share["user"], "_raw": {"account": share["account"]}}
+        self.assertTrue(sjobs.job_fairshare(mine, [share]).startswith("low: "))
+        self.assertEqual(sjobs.job_fairshare({"user": "other"}, [share]), "")
+        two = [
+            dict(snapshot["shares"][0], account="a"),
+            {"account": "b", "user": "x", "fairshare": 0.7},
+        ]
+        self.assertEqual(sjobs.fairshare_note(two).plain, "fair share a low, b good")
+        self.assertIsNone(sjobs.fairshare_note([]))
 
     def test_status_glyphs(self):
         for state, reason, expected in (
@@ -914,14 +962,108 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(len(rows), 2)
         folded = rows[0]
         self.assertEqual(folded["job_id"], "500_[1-3,7]")
-        self.assertEqual(folded["name"], "sweep ×4")
-        self.assertEqual((folded["cpus"], folded["mem"]), ("8", "16G"))
+        self.assertEqual(folded["_marker"], "▸ ")
+        self.assertEqual(folded["resources"], "2c 4G ×4")
+        self.assertEqual((folded["_cpus"], folded["_mem"]), (8, 16 * 1024))
         self.assertEqual(len(folded["_tasks"]), 4)
         self.assertTrue(sjobs.CANCELABLE_JOB_ID_RE.fullmatch(folded["job_id"]))
-        # Expanded arrays keep one row per task.
-        self.assertEqual(len(sjobs.group_tasks("RUNNING", tasks, expanded={500})), 4)
+        # Expanded arrays keep one row per task, the first marked ▾.
+        expanded = sjobs.group_tasks("RUNNING", tasks, expanded={500})
+        self.assertEqual([row["_marker"] for row in expanded], ["▾ ", "  ", "  ", "  "])
         # A single task stays as it is.
         self.assertIs(sjobs.group_tasks("RUNNING", tasks[:1])[0], tasks[0])
+
+    def test_rows_of_one_array_stay_together(self):
+        # Pending tasks split out of an array (requeued, say) and the record of
+        # the tasks not started yet: the record sorts between other jobs and
+        # the tasks, but its array's rows must not be split up.
+        def pending(job_id, submit, **extra):
+            return sjobs.normalize_job(
+                {
+                    "job_id": job_id,
+                    "job_state": ["PENDING"],
+                    "submit_time": submit,
+                    "name": "sweep",
+                    **extra,
+                },
+                now=NOW,
+            )
+
+        record = pending(900, 10, array_job_id=900, array_task_string="5-9")
+        other = pending(950, 20, name="other")
+        tasks = [
+            pending(900 + i, 30 + i, array_job_id=900, array_task_id=i) for i in (1, 2)
+        ]
+        jobs = sjobs.sort_jobs("PENDING", [*tasks, other, record])
+        folded = sjobs.group_tasks("PENDING", jobs)
+        self.assertEqual(
+            [row["job_id"] for row in folded], ["900_[1-2]", "900_[5-9]", "950"]
+        )
+        expanded = sjobs.group_tasks("PENDING", jobs, expanded={900})
+        self.assertEqual(
+            [(row["job_id"], row.get("_marker")) for row in expanded],
+            [
+                ("900_1", "▾ "),
+                ("900_2", "  "),
+                ("900_[5-9]", "  "),
+                ("950", None),
+            ],
+        )
+
+    def test_arrays_show_how_many_tasks_are_done(self):
+        rest = sjobs.normalize_job(
+            {
+                "job_id": 500,
+                "array_job_id": 500,
+                "array_task_string": "4-9",
+                "job_state": ["PENDING"],
+                "name": "sweep",
+            },
+            now=NOW,
+        )
+        jobs = [
+            self.task(1),
+            self.task(2, "COMPLETED", end=NOW - 60),
+            self.task(3, "FAILED", end=NOW - 60),
+            rest,
+        ]
+        self.assertEqual(sjobs.array_summaries(jobs), {500: "1/9 done, 1 failed"})
+        rows = sjobs.category_rows(
+            "PENDING", [rest], summaries=sjobs.array_summaries(jobs)
+        )
+        self.assertEqual(sjobs.cell(rows[0], "title", {}), "sweep  1/9 done, 1 failed")
+        self.assertEqual(sjobs.count_tasks("1-4,7%2"), 5)
+        self.assertEqual(sjobs.count_tasks("0-9:2"), 5)
+
+    def test_repeated_names_show_their_directories(self):
+        jobs = [
+            self.running(1, 100, cwd="/p/a/run"),
+            self.running(2, 100, cwd="/p/b/run"),
+            self.running(3, 100, cwd="/p/c/eq"),
+        ]
+        for job in jobs:
+            job["name"] = "md"
+        jobs.append(self.running(4, 100, cwd="/p/d"))
+        jobs[3]["name"] = "unique"
+        sjobs.disambiguate(jobs)
+        self.assertEqual(
+            [job["_where"] for job in jobs], ["a/run", "b/run", "c/eq", ""]
+        )
+
+    def test_all_users_fold_into_one_row_each(self):
+        jobs = [self.running(i, NOW + 100) for i in (1, 2, 3)]
+        for job, user, cpus in zip(jobs, ("me", "bob", "bob"), (4, 8, 8), strict=True):
+            job["user"], job["_cpus"] = user, cpus
+        rows = sjobs.category_rows(
+            "RUNNING", jobs, by_user=True, users={"me"}, first={"me"}
+        )
+        self.assertEqual(
+            [(row.get("_group"), row.get("_indent", False)) for row in rows],
+            [("me", False), (None, True), ("bob", False)],
+        )
+        self.assertEqual(rows[0]["_summary"], "1 job")
+        self.assertEqual(rows[2]["resources"], "16c")
+        self.assertEqual(rows[2]["_marker"], "▸ ")
 
     def test_folded_finished_tasks_count_their_states(self):
         tasks = [
@@ -930,8 +1072,10 @@ class RenderTests(unittest.TestCase):
             self.task(3, "COMPLETED", end=NOW - 10),
         ]
         folded = sjobs.group_tasks("OTHER", sjobs.sort_jobs("OTHER", tasks))[0]
-        self.assertEqual(folded["state_label"], "2 completed, 1 failed")
+        self.assertEqual(folded["outcome"], "2 completed, 1 failed")
         self.assertEqual(folded["_severity"], "error")
+        # Ran: the longest task, which started 600 s ago and ended at NOW - 10.
+        self.assertEqual(folded["ran"], "≤" + sjobs.format_duration(590))
 
     def aligned(self):
         running = [self.running(1, NOW + 100)]
@@ -962,14 +1106,12 @@ class RenderTests(unittest.TestCase):
 
     def test_shared_leading_columns_line_up(self):
         _tables, widths = self.aligned()
-        for key in ("glyph", "job_id", "name"):
+        for key in ("glyph", "title"):
             self.assertEqual(len({widths[name][key] for name in widths}), 1, key)
-        self.assertEqual(widths["OTHER"]["job_id"], len("11700351_[99-100]"))
-        self.assertEqual(widths["PENDING"]["name"], len("a-longer-name"))
-        # Running and pending also share CPUs, Mem and GPUs; finished does not.
-        for key in ("cpus", "mem", "gpus"):
-            self.assertEqual(widths["RUNNING"][key], widths["PENDING"][key], key)
-        self.assertNotIn("cpus", widths["OTHER"])
+        self.assertEqual(widths["PENDING"]["title"], len("a-longer-name"))
+        # Running and pending also share Resources; finished does not.
+        self.assertEqual(widths["RUNNING"]["resources"], widths["PENDING"]["resources"])
+        self.assertNotIn("resources", widths["OTHER"])
 
     def test_long_job_ids_are_capped(self):
         self.assertEqual(sjobs.truncate_job_id("1000_[1-4]", 20), "1000_[1-4]")
@@ -1059,7 +1201,7 @@ class RenderTests(unittest.TestCase):
         # sprio complains when nothing is pending; that is not worth a note.
         quiet = summary_text({"jobs": [], "shares": [], "problems": problems}, now=NOW)
         self.assertNotIn("priority factors", quiet)
-        self.assertIn("no jobs", quiet)
+        self.assertNotIn("fair share", quiet)
 
     def test_cwd_is_kept_whole_until_rendering(self):
         job = self.running(1, 100, cwd="/x/" + "d" * 80)
@@ -1233,3 +1375,254 @@ class CliTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InformationTests(unittest.TestCase):
+    def job(self, **fields):
+        return sjobs.normalize_job(fields, now=NOW)
+
+    def test_dependencies_name_the_jobs_they_wait_for(self):
+        running = self.job(
+            job_id=10,
+            name="md run",
+            job_state=["RUNNING"],
+            start_time=NOW - 600,
+            end_time=NOW + 3600,
+        )
+        waiting = self.job(
+            job_id=11,
+            job_state=["PENDING"],
+            state_reason="Dependency",
+            dependency="afterok:10(unfulfilled),afterany:99+5,singleton",
+        )
+        sjobs.resolve_dependencies([running, waiting], NOW)
+        self.assertEqual(
+            waiting["reason"],
+            f"after md run succeeds (ends {sjobs.format_when(NOW + 3600, NOW)}), "
+            "after 99 ends, other jobs with its name (singleton)",
+        )
+        self.assertFalse(waiting["_routine"])
+
+    def test_routine_reasons_are_marked(self):
+        queued = self.job(job_state=["PENDING"], state_reason="Priority")
+        held = self.job(job_id=7, job_state=["PENDING"], state_reason="JobHeldUser")
+        self.assertEqual((queued["reason"], queued["_routine"]), ("in line", True))
+        self.assertEqual((held["reason"], held["_routine"]), ("held by you", False))
+        self.assertEqual(held["_hint"], "Release it with `scontrol release 7`.")
+        self.assertEqual(sjobs.cell_style(queued, "reason"), sjobs.STYLES["muted"])
+
+    def test_finished_jobs_explain_their_outcome(self):
+        timeout = self.job(job_state=["TIMEOUT"], time_limit=720)
+        oom = self.job(job_state=["OUT_OF_MEMORY"], tres_req_str="cpu=1,mem=4G")
+        failed = self.job(job_state=["FAILED"], exit_code={"return_code": 2})
+        done = self.job(job_state=["COMPLETED"], exit_code={"return_code": 0})
+        self.assertEqual(
+            (timeout["outcome"], timeout["note"]), ("timed out", "limit was 12h00m")
+        )
+        self.assertIn("--time", timeout["_hint"])
+        self.assertEqual(
+            (oom["outcome"], oom["note"]), ("out of memory", "requested 4G")
+        )
+        self.assertEqual(failed["outcome"], "failed (exit 2)")
+        self.assertEqual((done["outcome"], done["note"]), ("completed", ""))
+
+    def test_compact_resources(self):
+        self.assertEqual(sjobs.compact_gpus("1 x A100 (80GB)"), "A100·80GB")
+        self.assertEqual(sjobs.compact_gpus("2 x GPU / node"), "2×GPU/node")
+        self.assertEqual(sjobs.compact_gpus("1 x A100|A40"), "A100|A40")
+        self.assertEqual(sjobs.format_resources("4", "", ""), "4c")
+
+    def test_times_are_clock_times(self):
+        running = self.job(
+            job_state=["RUNNING"],
+            start_time=NOW - 600,
+            end_time=NOW + 3600,
+            time_limit=70,
+        )
+        self.assertEqual(running["end_time"], sjobs.format_when(NOW + 3600, NOW))
+        self.assertEqual(running["_ends_in"], "in 1h00m")
+        ended = self.job(
+            job_state=["COMPLETED"], start_time=NOW - 600, end_time=NOW - 60
+        )
+        self.assertEqual(ended["ended"], sjobs.format_when(NOW - 60, NOW))
+
+    def test_attention_lines_put_the_most_urgent_first(self):
+        closing = self.job(
+            job_id=1,
+            name="eq",
+            job_state=["RUNNING"],
+            start_time=NOW - 3500,
+            end_time=NOW + 100,
+            time_limit=60,
+        )
+        blocked = self.job(
+            job_id=2, name="big", job_state=["PENDING"], state_reason="BadConstraints"
+        )
+        failures = [
+            self.job(job_id=i, name=f"f{i}", job_state=["FAILED"], end_time=NOW - 60)
+            for i in (3, 4)
+        ]
+        old = self.job(job_id=5, job_state=["FAILED"], end_time=NOW - 2 * 3600)
+        grouped = sjobs.group_jobs([closing, blocked, *failures, old])
+        lines = [line.plain for line in sjobs.attention_lines(grouped, NOW)]
+        self.assertEqual(
+            lines,
+            [
+                f"● eq 1 reaches its time limit {closing['end_time']} (1m left)",
+                "✗ big 2 constraints cannot be met",
+                "✗ 2 jobs failed in the last hour: f3, f4",
+            ],
+        )
+        self.assertEqual(sjobs.attention_lines(grouped, NOW, own=set()), [])
+
+    def test_status_counts_down(self):
+        when = datetime(2026, 11, 25, 16, 2).timestamp()
+        self.assertEqual(
+            sjobs.render_status(when, 42).plain, "updated 16:02 · next in 0:42"
+        )
+        self.assertEqual(
+            sjobs.render_status(when, busy=True, failed=True).plain,
+            "updated 16:02 · update failed · updating…",
+        )
+
+    def test_section_rule_fits_its_line(self):
+        rule = sjobs.category_title("PENDING", 2, 5, Text("note"), width=40)
+        self.assertEqual(len(rule), 40)
+        self.assertTrue(rule.plain.startswith("── Pending · 2 of 5 ─"))
+        self.assertTrue(rule.plain.endswith(" note ──"))
+        long = sjobs.category_title("PENDING", 2, None, Text("n" * 80), width=40)
+        self.assertEqual(len(long), 40)
+
+    def test_check_reads_log_age_and_usage(self):
+        job = self.job(
+            job_id=42,
+            job_state=["RUNNING"],
+            start_time=NOW - 1000,
+            cpus=4,
+            tres_alloc_str="cpu=4,mem=8G",
+            standard_output="/w/out's.log",
+        )
+        script = sjobs.build_check_script(job)
+        self.assertIn("sstat -a -n -P -j 42", script)
+        self.assertIn(shlex.quote("/w/out's.log"), script)
+        sections = {
+            "now": f"{NOW}\n",
+            "log": f"{NOW - 180}\n",
+            "sstat": "42.batch|4194304K|00:20:00|1\n42.0|2G|10:00|2\n",
+        }
+        self.assertEqual(
+            sjobs.parse_check(sections, job),
+            [
+                ("Output written", "3m ago"),
+                ("Memory peak", "4G of 8G (50%)"),
+                ("CPU use", "60% of 4 CPUs"),
+            ],
+        )
+        quiet = sjobs.parse_check({"now": f"{NOW}\n", "sstat": ""}, job)
+        self.assertEqual(quiet, [("Usage", "no steps to measure yet")])
+        self.assertEqual(sjobs.cpu_seconds("1-02:03:04"), 93784)
+        self.assertIsNone(sjobs.cpu_seconds("n/a"))
+
+    def test_layout_is_validated(self):
+        with write_config('layout = "tabs"\n'):
+            self.assertEqual(sjobs.load_config()["layout"], "tabs")
+        with write_config('layout = "grid"\n'), self.assertRaises(click.ClickException):
+            sjobs.load_config()
+
+
+class OptInDataTests(unittest.TestCase):
+    def test_sinfo_counts_idle_nodes(self):
+        idle, problem = sjobs.parse_sinfo("gpu|3/2/0/5|96/64/0/160\nbad line\n")
+        self.assertIsNone(problem)
+        self.assertEqual(idle, {"gpu": {"nodes": 2, "total": 5, "cpus": 64}})
+        self.assertEqual(
+            sjobs.describe_idle(idle, ["gpu", "cpu"]),
+            "gpu: 64 CPUs free, 2 of 5 nodes idle",
+        )
+        self.assertEqual(
+            sjobs.parse_sinfo("sinfo not found\n"), ({}, "sinfo not found")
+        )
+
+    def test_free_capacity_only_for_jobs_waiting_their_turn(self):
+        def pending(reason):
+            job = {
+                "job_id": 1,
+                "job_state": ["PENDING"],
+                "state_reason": reason,
+                "partition": "gpu",
+            }
+            return json.dumps({"jobs": [job], "errors": [], "warnings": []})
+
+        sections = (
+            f"{sjobs.SECTION_MARKER}sinfo\ngpu|3/2/0/5|96/64/0/160\n"
+            f"{sjobs.SECTION_MARKER}sshare\n{sjobs.SECTION_MARKER}sprio\n"
+        )
+        for reason, expected in (
+            ("Priority", "gpu: 64 CPUs free, 2 of 5 nodes idle"),
+            ("Dependency", ""),
+            ("JobHeldUser", ""),
+        ):
+            output = sections + f"{sjobs.SECTION_MARKER}squeue\n{pending(reason)}"
+            done = subprocess.CompletedProcess([], 0, stdout=output)
+            with (
+                patch("sjobs.sjobs.shutil.which", return_value="/usr/bin/squeue"),
+                patch("sjobs.sjobs.subprocess.run", return_value=done),
+            ):
+                snapshot = sjobs.fetch_snapshot(config={"idle_nodes": True}, now=NOW)
+            with self.subTest(reason=reason):
+                self.assertEqual(snapshot["jobs"][0]["_idle"], expected)
+
+    def test_sinfo_only_when_asked(self):
+        plain = sjobs.build_script()
+        self.assertNotIn("sinfo", plain)
+        script = sjobs.build_script(idle=True)
+        self.assertIn("sinfo -h -o", script)
+        # Still exactly one squeue call, and it runs last.
+        self.assertEqual(script.count("squeue --json"), 1)
+        self.assertLess(script.index("sinfo"), script.index("squeue --json"))
+
+    def test_sacct_rows_become_jobs(self):
+        text = (
+            "900|900|md|CANCELLED by 1000|0:15|2026-11-12T00:00:00"
+            "|2026-11-12T01:00:00|1-00:00:00|4|4000Mc|/w|cpu|alice|None assigned\n"
+            "905|901_3|sweep|COMPLETED|0:0|2026-11-12T00:00:00|2026-11-12T00:10:00"
+            "|UNLIMITED|1|1G|/w|cpu|alice|n1\n"
+            "910|910|run|FAILED|0:0|None|Unknown|10:00|1|1G|/w|cpu|alice|n1\n"
+        )
+        jobs, problem = sjobs.parse_sacct(text)
+        self.assertIsNone(problem)
+        self.assertEqual(len(jobs), 2)
+        first = sjobs.normalize_job(jobs[0], now=NOW)
+        self.assertEqual(first["state_label"], "cancelled")
+        self.assertEqual(first["time_limit"], "1d00h")
+        self.assertEqual(first["mem"], "3.9G")
+        self.assertEqual(first["exit"], "signal 15")
+        second = sjobs.normalize_job(jobs[1], now=NOW)
+        self.assertEqual(second["job_id"], "901_3")
+        self.assertEqual(second["time_limit"], "unlimited")
+        self.assertEqual(
+            sjobs.parse_sacct("sacct: error: no accounting\n")[1],
+            "sacct: error: no accounting",
+        )
+
+    def test_sacct_script(self):
+        script = sjobs.build_sacct_script(24, "o'neil")
+        self.assertIn("-S now-24hours", script)
+        self.assertIn("-u " + shlex.quote("o'neil"), script)
+        self.assertIn(sjobs.REMOTE_HOME_MARKER, script)
+
+    def test_opt_in_config_is_validated(self):
+        for text in (
+            "history_hours = -1\n",
+            "history_hours = true\n",
+            "idle_nodes = 1\n",
+        ):
+            with (
+                self.subTest(text=text),
+                write_config(text),
+                self.assertRaises(click.ClickException),
+            ):
+                sjobs.load_config()
+        with write_config("history_hours = 24\nidle_nodes = true\n"):
+            config = sjobs.load_config()
+        self.assertEqual((config["history_hours"], config["idle_nodes"]), (24, True))

@@ -16,6 +16,8 @@ from rich.text import Text
 
 MAX_CWD_WIDTH = 56
 MAX_NAME_WIDTH = 32
+MAX_TITLE_WIDTH = 48
+MAX_NOTE_WIDTH = 24
 MAX_JOB_ID_WIDTH = 20
 MAX_REASON_WIDTH = 48
 # Stop a hung SSH connection or squeue instead of leaving it on the login node.
@@ -34,6 +36,9 @@ OPTIONAL_COLUMNS = {
     "partition": "partition",
     "priority": "priority and its weighted factors (pending)",
 }
+# How the three tables share the window: one above the other, as tabs, or
+# stacked while they fit (the default).
+LAYOUTS = ("auto", "stacked", "tabs")
 # Progress at or beyond this is highlighted: the job is about to hit its limit.
 NEAR_LIMIT = 0.9
 # Constraint features that look like GPU models: a100, a100_80gb, l40s, h200,
@@ -69,6 +74,26 @@ REMOTE_HOME_MARKER = "SJOBS_HOME="
 # Starts the output of one tool in the script; squeue always comes last.
 SECTION_MARKER = "SJOBS_SECTION="
 
+# Partition, nodes and CPUs as allocated/idle/other/total.
+SINFO_FORMAT = "%R|%F|%C"
+# Finished jobs from the accounting database, for `history_hours`.
+SACCT_FIELDS = (
+    "JobIDRaw",
+    "JobID",
+    "JobName",
+    "State",
+    "ExitCode",
+    "Start",
+    "End",
+    "Timelimit",
+    "AllocCPUS",
+    "ReqMem",
+    "WorkDir",
+    "Partition",
+    "User",
+    "NodeList",
+)
+SACCT_STATES = "CD,F,TO,OOM,NF,BF,DL,CA,PR"
 SSHARE_FIELDS = (
     "Account",
     "User",
@@ -96,18 +121,15 @@ CATEGORIES = {
         "title": "Running",
         "fields": [
             ("glyph", " "),
-            ("job_id", "Job ID"),
-            ("name", "Name"),
-            ("cpus", "CPUs"),
-            ("mem", "Mem"),
-            ("gpus", "GPUs"),
+            ("title", "Name"),
+            ("resources", "Resources"),
+            ("progress", "Time left"),
+            ("end_time", "Ends"),
             ("nodes", "Nodes"),
             ("partition", "Partition"),
             ("cwd", "Path"),
-            ("progress", "Progress"),
-            ("time_left", "Left"),
+            ("job_id", "ID"),
         ],
-        "color": "green",
         # Soonest to finish first.
         "sort": ("_end_time", "_job_id"),
     },
@@ -115,57 +137,84 @@ CATEGORIES = {
         "title": "Pending",
         "fields": [
             ("glyph", " "),
-            ("job_id", "Job ID"),
-            ("name", "Name"),
-            ("cpus", "CPUs"),
-            ("mem", "Mem"),
-            ("gpus", "GPUs"),
+            ("title", "Name"),
+            ("resources", "Resources"),
             ("time_limit", "Limit"),
+            ("waiting", "Waited"),
+            ("est_start", "Starts"),
             ("partition", "Partition"),
             ("cwd", "Path"),
-            ("waiting", "Waiting"),
-            ("est_start", "Starts"),
             ("priority", "Priority"),
             ("reason", "Why"),
+            ("job_id", "ID"),
         ],
-        "color": "cyan",
         # Highest priority first, then oldest submission.
         "sort": ("_priority", "_submit_time", "_job_id"),
     },
     "OTHER": {
-        "title": "Finished & other",
+        "title": "Finished",
         "fields": [
             ("glyph", " "),
-            ("job_id", "Job ID"),
-            ("name", "Name"),
-            ("state_label", "State"),
-            ("exit", "Exit"),
+            ("title", "Name"),
+            ("outcome", "Outcome"),
             ("ran", "Ran"),
             ("ended", "Ended"),
+            ("note", "Note"),
             ("partition", "Partition"),
             ("cwd", "Path"),
-            ("log", "Log"),
+            ("job_id", "ID"),
         ],
-        "color": "magenta",
         # Most recently ended first.
         "sort": ("_ended", "_job_id"),
     },
 }
-RIGHT_ALIGNED = {"cpus", "mem", "time_left", "time_limit", "waiting", "ran", "exit"}
-# Styles use only the terminal's 16 ANSI colors, bold and dim, so they follow
-# whatever light or dark palette the terminal has.
-SEVERITY_STYLES = {"error": "bold red", "warn": "yellow", "ok": "green"}
+RIGHT_ALIGNED = {"time_limit", "waiting", "ran"}
+# When a table is wider than the window, columns go in this order: the lowest
+# number first. Columns not listed (the marker, the name, time left, why and
+# outcome) always stay.
+DROP_ORDER = {
+    "cwd": 10,
+    "nodes": 11,
+    "priority": 12,
+    "partition": 13,
+    "job_id": 20,
+    "time_limit": 30,
+    "waiting": 40,
+    "est_start": 41,
+    "ran": 42,
+    "resources": 50,
+    "ended": 51,
+    "note": 52,
+    "end_time": 60,
+}
+# Columns that shrink (to this width) before any column is dropped.
+SHRINK_TO = {"cwd": 16, "nodes": 8, "title": 16, "reason": 24}
+# Columns that always show, even when every row is empty there.
+ALWAYS_SHOWN = {"glyph", "title"}
+# Styles use only the terminal's 16 ANSI colors, bold and named tokens, so they
+# follow whatever light or dark palette the terminal has. Text is never yellow
+# or cyan, which are faint on light backgrounds; those mark glyphs and bars.
+# The app replaces "muted" with a gray made of the terminal's own colors.
+STYLES = {
+    "muted": "dim",
+    "error": "bold red",
+    "warn": "yellow",
+    "ok": "green",
+    "running": "green",
+    "pending": "",
+    "changed": "bold",
+}
 
 # Pending reasons as Slurm reports them, in words, with how serious they are:
 # "error" means the job will not start without the user doing something.
 PENDING_REASONS = {
-    "Priority": ("behind higher-priority jobs", None),
-    "Resources": ("waiting for free resources", None),
+    "Priority": ("in line", None),
+    "Resources": ("next, waiting for free nodes", None),
     "BeginTime": ("waiting for its begin time", None),
     "JobArrayTaskLimit": ("array task limit (%) reached", None),
     "Reservation": ("waiting for its reservation", None),
     "ReqNodeNotAvail": ("needed nodes are down, drained or reserved", "warn"),
-    "JobHeldUser": ("held by you: scontrol release <id>", "warn"),
+    "JobHeldUser": ("held by you", "warn"),
     "JobHeldAdmin": ("held by an administrator", "warn"),
     "launch failed requeued held": ("launch failed; requeued and held", "error"),
     "DependencyNeverSatisfied": ("dependency failed; will never start", "error"),
@@ -175,6 +224,22 @@ PENDING_REASONS = {
     "InvalidQOS": ("invalid QOS", "error"),
     "InvalidAccount": ("invalid account", "error"),
     "None": ("", None),
+}
+# Reasons that only say the job waits its turn: shown faint, not as news.
+ROUTINE_REASONS = {"Priority", "Resources", "None", ""}
+# What to do about a pending reason, for the details.
+REASON_HINTS = {
+    "JobHeldUser": "Release it with `scontrol release {id}`.",
+    "JobHeldAdmin": "Ask the cluster administrators why it is held.",
+    "PartitionTimeLimit": "Ask for less time (--time) or use another partition.",
+    "PartitionNodeLimit": "Ask for fewer nodes or use another partition.",
+    "BadConstraints": "Check --constraint and the GPU or node features you ask for.",
+    "InvalidQOS": "Check --qos; cancel and resubmit with a valid one.",
+    "InvalidAccount": "Check --account; cancel and resubmit with a valid one.",
+    "DependencyNeverSatisfied": "Cancel it, fix what it depends on, then resubmit.",
+    "ReqNodeNotAvail": "It starts when the nodes come back, or ask for other nodes.",
+    "Resources": "It has the highest priority and starts when nodes free up.",
+    "Priority": "Jobs with a higher priority go first; it moves up while it waits.",
 }
 LIMIT_RESOURCES = {
     "Cpu": "CPU",
@@ -235,6 +300,16 @@ def load_config():
             f"Config {path}: 'path_prefixes' must be a list of non-empty strings"
         )
 
+    for key in ("idle_nodes",):
+        if not isinstance(config.get(key, False), bool):
+            raise click.ClickException(f"Config {path}: '{key}' must be true or false")
+
+    hours = config.get("history_hours", 0)
+    if isinstance(hours, bool) or not isinstance(hours, int) or not 0 <= hours <= 720:
+        raise click.ClickException(
+            f"Config {path}: 'history_hours' must be a whole number from 0 to 720"
+        )
+
     notify = config.get("desktop_notifications", False)
     if not isinstance(notify, bool):
         raise click.ClickException(
@@ -244,6 +319,12 @@ def load_config():
     theme = config.get("theme")
     if theme is not None and not (isinstance(theme, str) and theme):
         raise click.ClickException(f"Config {path}: 'theme' must be a non-empty string")
+
+    layout = config.get("layout", "auto")
+    if layout not in LAYOUTS:
+        raise click.ClickException(
+            f"Config {path}: 'layout' must be one of {', '.join(LAYOUTS)}"
+        )
 
     for key, allowed in (("gpu_types", None), ("columns", list(OPTIONAL_COLUMNS))):
         values = config.get(key, [])
@@ -319,8 +400,9 @@ def optional_section(name, command):
     )
 
 
-def build_script(show_all=False, username=None):
-    """Shell script: home markers, then sshare and sprio, then squeue.
+def build_script(show_all=False, username=None, idle=False):
+    """Shell script: home markers, then sshare and sprio (and sinfo with
+    `idle`), then squeue.
 
     squeue runs last, so its exit status and stderr decide success and
     everything after its marker is its JSON.
@@ -340,15 +422,20 @@ def build_script(show_all=False, username=None):
             optional_section(
                 "sprio", f"sprio -h -o {shlex.quote(SPRIO_FORMAT)}{sprio_user}"
             ),
+            *(
+                [optional_section("sinfo", f"sinfo -h -o {shlex.quote(SINFO_FORMAT)}")]
+                if idle
+                else []
+            ),
             f"printf '%s\\n' {shlex.quote(SECTION_MARKER + 'squeue')}",
             shlex.join(build_squeue_args(show_all=show_all, username=username)),
         ]
     )
 
 
-def build_cmdline(show_all=False, username=None, host=None):
+def build_cmdline(show_all=False, username=None, host=None, idle=False):
     """Build the command: the script over SSH if a host is set, else locally."""
-    script = build_script(show_all=show_all, username=username)
+    script = build_script(show_all=show_all, username=username, idle=idle)
 
     if not host:
         if shutil.which("squeue"):
@@ -390,9 +477,9 @@ def run_command(cmdline, description, action):
     return result.stdout
 
 
-def run_squeue(show_all=False, username=None, host=None):
+def run_squeue(show_all=False, username=None, host=None, idle=False):
     """Run the script and return stdout."""
-    cmdline = build_cmdline(show_all=show_all, username=username, host=host)
+    cmdline = build_cmdline(show_all=show_all, username=username, host=host, idle=idle)
     description = f"squeue on {host}" if host else "squeue"
     return run_command(cmdline, description, "fetch jobs")
 
@@ -416,6 +503,96 @@ def run_tail(path, host=None, lines=200):
         command = ["ssh", host, shlex.join(["sh", "-lc", shlex.join(command)])]
     description = f"tail {path}" + (f" on {host}" if host else "")
     return run_command(command, description, "read the log")
+
+
+def build_check_script(job):
+    """Script that checks a running job: the clock, when its output file was
+    last written, and what its steps use (sstat; the compute nodes answer,
+    not the controller)."""
+    job_id = unwrap_slurm_value((job.get("_raw") or {}).get("job_id"))
+    if not isinstance(job_id, int):
+        raise click.ClickException("This job has no job ID to check.")
+    steps = []
+    if job.get("_output"):
+        steps.append(
+            optional_section("log", f"stat -c %Y -- {shlex.quote(job['_output'])}")
+        )
+    steps.append(
+        optional_section(
+            "sstat", f"sstat -a -n -P -j {job_id} -o JobID,MaxRSS,AveCPU,NTasks"
+        )
+    )
+    return "; ".join([optional_section("now", "date +%s"), *steps])
+
+
+def run_check(job, host=None):
+    """Check a running job; returns its rows for the details."""
+    script = build_check_script(job)
+    if host:
+        cmdline = ["ssh", host, shlex.join(["sh", "-lc", script])]
+    else:
+        cmdline = ["sh", "-c", script]
+    description = "job check" + (f" on {host}" if host else "")
+    _homes, sections, _rest = split_sections(
+        run_command(cmdline, description, "check the job")
+    )
+    return parse_check(sections, job)
+
+
+def cpu_seconds(text):
+    """sstat CPU time `[D-][HH:]MM:SS[.mmm]` in seconds; None if unreadable."""
+    match = re.fullmatch(r"(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)", text.strip())
+    if not match:
+        return None
+    days, hours, minutes, seconds = match.groups()
+    return (
+        int(days or 0) * 86400
+        + int(hours or 0) * 3600
+        + int(minutes) * 60
+        + float(seconds)
+    )
+
+
+def parse_check(sections, job):
+    """Rows for the details from the check script's sections."""
+    rows = []
+    now_text = (sections.get("now") or "").strip()
+    now = int(now_text) if now_text.isdigit() else time.time()
+    log = (sections.get("log") or "").strip()
+    if log.isdigit():
+        rows.append(("Output written", format_age(int(log), now) or "just now"))
+    elif "log" in sections:
+        rows.append(("Output written", first_line(log) or "unknown"))
+
+    peak = None
+    cpu = 0.0
+    seen = False
+    for line in (sections.get("sstat") or "").splitlines():
+        parts = line.strip().split("|")
+        if len(parts) != 4:
+            continue
+        seen = True
+        memory = tres_memory_mb(f"mem={parts[1]}")
+        if memory is not None:
+            peak = max(peak or 0, memory)
+        seconds = cpu_seconds(parts[2])
+        tasks = int(parts[3]) if parts[3].isdigit() else 1
+        if seconds is not None:
+            cpu += seconds * tasks
+    if not seen:
+        problem = first_line(sections.get("sstat"))
+        rows.append(("Usage", problem or "no steps to measure yet"))
+        return rows
+    if peak is not None:
+        usage = format_memory(peak)
+        if job["_mem"]:
+            usage += f" of {job['mem']} ({round(100 * peak / job['_mem'])}%)"
+        rows.append(("Memory peak", usage))
+    start = epoch((job.get("_raw") or {}).get("start_time"))
+    if start and job["_cpus"] and now > start:
+        share = round(100 * cpu / ((now - start) * job["_cpus"]))
+        rows.append(("CPU use", f"{share}% of {plural(job['_cpus'], 'CPU')}"))
+    return rows
 
 
 def run_scancel(job_id, host=None):
@@ -757,12 +934,14 @@ def time_limit_seconds(value):
 
 
 def format_duration(seconds):
-    """Compact duration: 45m, 3h12m, 1d04h."""
+    """Compact duration: <1m, 45m, 3h12m, 1d04h."""
     if seconds is None:
         return ""
     if seconds == math.inf:
         return "unlimited"
-    minutes = int(max(seconds, 0) // 60)
+    if seconds < 60:
+        return "<1m"
+    minutes = int(seconds // 60)
     days, minutes = divmod(minutes, 24 * 60)
     hours, minutes = divmod(minutes, 60)
     if days:
@@ -810,12 +989,10 @@ def format_when(timestamp, now):
 
 
 def progress_bar(fraction, width=PROGRESS_WIDTH):
-    """A thin bar plus percentage, e.g. `━━━───────  25%`."""
+    """A thin bar for the share of the time limit used, e.g. `━━━───────`."""
     fraction = min(max(fraction, 0.0), 1.0)
     filled = round(fraction * width)
-    return (
-        f"{BAR_DONE * filled}{BAR_LEFT * (width - filled)} {round(fraction * 100):3d}%"
-    )
+    return BAR_DONE * filled + BAR_LEFT * (width - filled)
 
 
 def gpu_count(tres_str):
@@ -996,15 +1173,233 @@ def describe_reason(reason, dependency=""):
     return reason, None
 
 
-# Status markers in front of each row, by category and severity.
-GLYPHS = {
-    "RUNNING": ("●", "green"),
-    "PENDING": ("○", "dim"),
-    "error": ("✗", "bold red"),
-    "warn": ("!", "yellow"),
-    "ok": ("✓", "green"),
-    "OTHER": ("·", "dim"),
+def compact_gpus(gpus):
+    """`1 x A100 (80GB)` -> `A100·80GB`, `2 x GPU / node` -> `2×GPU/node`."""
+    text = re.sub(r" \((\d+GB)\)", r"·\1", gpus)
+    text = re.sub(r"\b1 x ", "", text)
+    text = re.sub(r"(\d+) x ", r"\1×", text)
+    return text.replace(" / ", "/").replace("; ", ", ")
+
+
+def format_resources(cpus, memory, gpus):
+    """One compact cell: `16c 16G A100·80GB`."""
+    parts = []
+    if cpus:
+        parts.append(f"{cpus}c")
+    if memory:
+        parts.append(memory)
+    if gpus:
+        parts.append(compact_gpus(gpus))
+    return " ".join(parts)
+
+
+def count_tasks(task_string):
+    """Number of tasks in an array task string: `1-4,7%2` -> 5, `0-9:2` -> 5."""
+    total = 0
+    for part in format_value(task_string).split("%")[0].split(","):
+        match = re.fullmatch(r"(\d+)(?:-(\d+)(?::(\d+))?)?", part.strip())
+        if match:
+            first, last, step = match.groups()
+            last = int(last) if last else int(first)
+            total += len(range(int(first), last + 1, int(step or 1)))
+    return total
+
+
+def explain_outcome(job):
+    """Why a finished job ended as it did: (short note, advice for the details)."""
+    state = job["state"].upper()
+    exit_code = job["exit"]
+    if state == "TIMEOUT":
+        limit = job["time_limit"]
+        return (
+            f"limit was {limit}" if limit else "hit its time limit",
+            (
+                "It ran out of time. Ask for more (--time), or save and resume "
+                "from checkpoints."
+            ),
+        )
+    if state == "OUT_OF_MEMORY":
+        mem = job["mem"]
+        return (
+            f"requested {mem}" if mem else "needed more memory",
+            (
+                "It used more memory than it asked for. Ask for more (--mem or "
+                "--mem-per-cpu)."
+            ),
+        )
+    if state == "FAILED":
+        return (
+            "l shows the log",
+            (
+                f"The script exited with {exit_code or 'an error'}. The end of its "
+                "output or error file (l) usually says why."
+            ),
+        )
+    if state in ("NODE_FAIL", "BOOT_FAIL"):
+        return "not your fault", "A node failed under it. Resubmit it."
+    if state == "PREEMPTED":
+        return "make way", "A higher-priority job took its nodes. Resubmit it."
+    if state == "DEADLINE":
+        return "", "It could not finish before its --deadline."
+    return "", ""
+
+
+def outcome_text(job):
+    """State and exit code in one: `failed (exit 1)`, `completed`."""
+    label = job["state_label"]
+    code = job["exit"]
+    if code and code != "0" and job["state"].upper() != "CANCELLED":
+        return f"{label} (exit {code})" if code.isdigit() else f"{label} ({code})"
+    return label
+
+
+def dependency_targets(dependency):
+    """`afterok:12_*(unfulfilled),singleton` -> [("afterok", "12_*"), ("singleton", "")]."""
+    targets = []
+    for item in format_value(dependency).split(","):
+        item = re.sub(r"\((unfulfilled|failed)\)$", "", item.strip())
+        kind, _sep, ids = item.partition(":")
+        if not ids:
+            if kind:
+                targets.append((kind, ""))
+            continue
+        for target in ids.split(":"):
+            # A trailing `+N` is a delay in minutes, not part of the ID.
+            targets.append((kind, re.sub(r"\+\d+$", "", target)))
+    return targets
+
+
+DEPENDENCY_WORDS = {
+    "afterok": " succeeds",
+    "afternotok": " fails",
+    "aftercorr": " succeeds, task by task",
+    "after": " starts",
+    "afterany": " ends",
+    "afterburstbuffer": " ends",
 }
+
+
+def resolve_dependencies(jobs, now):
+    """Name the jobs pending jobs wait for, with their state or end time.
+
+    `after md run succeeds (ends today 18:13)` instead of `afterok:1000_*`.
+    Jobs no longer in the queue keep their ID.
+    """
+    by_id = {}
+    for job in jobs:
+        raw = job.get("_raw") or {}
+        for key in (raw.get("job_id"), job.get("_array_job")):
+            key = unwrap_slurm_value(key)
+            if isinstance(key, int):
+                by_id.setdefault(str(key), []).append(job)
+    for job in jobs:
+        raw = job.get("_raw") or {}
+        if format_value(raw.get("state_reason")) != "Dependency":
+            continue
+        parts = []
+        for kind, target in dependency_targets(raw.get("dependency")):
+            if not target:
+                parts.append(
+                    "other jobs with its name (singleton)"
+                    if kind == "singleton"
+                    else kind
+                )
+                continue
+            base, _sep, task = target.partition("_")
+            matches = by_id.get(base, [])
+            if task and task != "*":
+                matches = [m for m in matches if m["job_id"] == target] or matches
+            words = DEPENDENCY_WORDS.get(kind, "")
+            if not matches:
+                parts.append(f"after {target}{words}")
+                continue
+            name = matches[0]["name"] or target
+            categories = {classify_job(m) for m in matches}
+            if "PENDING" in categories:
+                status = "pending"
+            elif "RUNNING" in categories:
+                ends = [
+                    m["_end_time"]
+                    for m in matches
+                    if classify_job(m) == "RUNNING" and m["_end_time"] != math.inf
+                ]
+                status = f"ends {format_when(max(ends), now)}" if ends else "running"
+            else:
+                status = matches[0]["state_label"]
+            parts.append(f"after {name}{words} ({status})")
+        if parts:
+            job["reason"] = ", ".join(parts)
+
+
+def array_summaries(jobs):
+    """How far each array job has got: {array ID: `2/4 done`}.
+
+    Counts the tasks of every row the view knows, finished ones included.
+    """
+    counts = {}
+    for job in jobs:
+        array_id = job.get("_array_job")
+        if array_id is None:
+            continue
+        tally = counts.setdefault(array_id, {"total": 0, "done": 0, "failed": 0})
+        raw = job.get("_raw") or {}
+        tasks = count_tasks(raw.get("array_task_string")) or 1
+        tally["total"] += tasks
+        if classify_job(job) == "OTHER":
+            if job["_severity"] == "ok":
+                tally["done"] += tasks
+            elif job["_severity"] == "error":
+                tally["failed"] += tasks
+    summaries = {}
+    for array_id, tally in counts.items():
+        if tally["total"] < 2:
+            continue
+        text = f"{tally['done']}/{tally['total']} done"
+        if tally["failed"]:
+            text += f", {tally['failed']} failed"
+        summaries[array_id] = text
+    return summaries
+
+
+def disambiguate(jobs):
+    """Set `_where`, the end of the path, for jobs whose name is not unique.
+
+    Ten jobs called `run.sh` are told apart by their directories.
+    """
+    by_name = {}
+    for job in jobs:
+        job["_where"] = ""
+        by_name.setdefault(job["name"], []).append(job)
+    for same in by_name.values():
+        paths = {job["cwd"] for job in same}
+        if len(paths) < 2:
+            continue
+        for depth in (1, 2, 3):
+            tails = {
+                job["cwd"]: "/".join(job["cwd"].rstrip("/").split("/")[-depth:])
+                for job in same
+            }
+            if len(set(tails.values())) == len(paths):
+                break
+        for job in same:
+            job["_where"] = tails[job["cwd"]]
+
+
+# Status markers in front of each row, by category and severity, with style
+# names from STYLES.
+GLYPHS = {
+    "RUNNING": ("●", "running"),
+    "PENDING": ("○", "muted"),
+    "error": ("✗", "error"),
+    "warn": ("!", "warn"),
+    "ok": ("✓", "ok"),
+    "OTHER": ("·", "muted"),
+}
+
+
+def resolve_style(name):
+    """A style name from STYLES, or the style itself."""
+    return STYLES.get(name, name)
 
 
 def status_glyph(category, severity):
@@ -1047,9 +1442,12 @@ def normalize_job(job, prefixes=None, now=None, priorities=None, gpu_types=()):
     else:
         left = None
 
+    time_left = format_duration(math.inf if limit == math.inf else left)
     progress = ""
     if elapsed is not None and limit not in (None, math.inf):
-        progress = progress_bar(elapsed / limit)
+        progress = f"{progress_bar(elapsed / limit)} {time_left}"
+    elif elapsed is not None and limit == math.inf:
+        progress = "no limit"
 
     raw_id = unwrap_slurm_value(job.get("job_id"))
     sprio = (priorities or {}).get(raw_id)
@@ -1061,10 +1459,9 @@ def normalize_job(job, prefixes=None, now=None, priorities=None, gpu_types=()):
             priority = None
     cpus = unwrap_slurm_value(job.get("cpus"))
 
+    raw_reason = format_value(job.get("state_reason"))
     if pending:
-        reason, severity = describe_reason(
-            job.get("state_reason"), job.get("dependency")
-        )
+        reason, severity = describe_reason(raw_reason, job.get("dependency"))
     else:
         reason, severity = format_value(job.get("state_reason")), None
         if reason == "None":
@@ -1086,7 +1483,6 @@ def normalize_job(job, prefixes=None, now=None, priorities=None, gpu_types=()):
         "name": format_value(job.get("name")),
         "user": format_value(job.get("user_name")),
         "cwd": strip_prefix(job.get("current_working_directory"), prefixes),
-        "log": strip_prefix(output_path(job, "standard_output"), prefixes),
         "_output": output_path(job, "standard_output"),
         "_errors": output_path(job, "standard_error"),
         "cpus": format_value(job.get("cpus")),
@@ -1098,18 +1494,27 @@ def normalize_job(job, prefixes=None, now=None, priorities=None, gpu_types=()):
         "partition": format_value(job.get("partition")),
         "elapsed": format_duration(elapsed),
         "progress": progress,
-        "time_left": format_duration(math.inf if limit == math.inf else left),
-        "end_time": format_when(end, now),
+        "time_left": time_left,
+        "end_time": format_when(end, now) if elapsed is not None else "",
         "time_limit": format_duration(limit),
         "submitted": format_when(submit, now),
         "waiting": format_duration(now - submit) if submit and pending else "",
-        "est_start": format_until(start, now) if pending else "",
+        "est_start": f"~{format_when(start, now)}"
+        if pending and start and start > now
+        else "",
         "est_start_at": format_when(start, now) if start and start > now else "",
+        "_est_start_in": format_until(start, now) if pending else "",
+        "_ends_in": format_until(end, now) if elapsed is not None else "",
+        "_limit_seconds": limit,
         "priority": priority_text,
         "reason": reason,
         "exit": format_exit_code(job.get("exit_code")) if finished else "",
         "ran": format_duration(end - start) if finished and start and end else "",
-        "ended": format_age(end, now) if finished else "",
+        "_ran": end - start if finished and start and end else None,
+        "ended": format_when(end, now) if finished else "",
+        "_routine": pending and raw_reason in ROUTINE_REASONS,
+        "_hint": REASON_HINTS.get(raw_reason, "") if pending else "",
+        "_elapsed": elapsed,
         "_job_id": sort_number(job.get("job_id")),
         "_end_time": sort_number(job.get("end_time")),
         "_ended": -end if end is not None else float("inf"),
@@ -1121,14 +1526,29 @@ def normalize_job(job, prefixes=None, now=None, priorities=None, gpu_types=()):
         "_fraction": fraction,
         "_severity": severity if pending else state_severity,
         "_array_id": array_task_key(job),
+        "_array_job": array_job_id(job),
+        "_where": "",
         "_raw": job,
     }
+    normalized["resources"] = format_resources(
+        normalized["cpus"], normalized["mem"], normalized["gpus"]
+    )
+    normalized["outcome"] = outcome_text(normalized) if finished else ""
+    normalized["note"], outcome_hint = (
+        explain_outcome(normalized) if finished else ("", "")
+    )
+    if finished:
+        normalized["_hint"] = outcome_hint
+    if "{id}" in normalized["_hint"]:
+        normalized["_hint"] = normalized["_hint"].format(id=normalized["job_id"])
     category = classify_job(normalized)
     normalized["glyph"], normalized["_glyph_style"] = status_glyph(
         category, normalized["_severity"]
     )
     if category == "RUNNING" and (fraction or 0) >= NEAR_LIMIT:
-        normalized["_glyph_style"] = "yellow"
+        normalized["_glyph_style"] = "warn"
+    if category == "OTHER" and not finished:
+        normalized["outcome"] = state_label
     return normalized
 
 
@@ -1170,6 +1590,14 @@ def output_path(job, key):
     return re.sub(r"%(\d*)([AaJjNntux%])", fill, path)
 
 
+def array_job_id(job):
+    """The array job ID of a task or of a pending array record, else None."""
+    array_id = unwrap_slurm_value(job.get("array_job_id"))
+    if isinstance(array_id, int) and 0 < array_id < SLURM_NO_VAL:
+        return array_id
+    return None
+
+
 def array_task_key(job):
     """(array job ID, task ID) of a single array task, else None."""
     array_id = unwrap_slurm_value(job.get("array_job_id"))
@@ -1204,26 +1632,44 @@ SEVERITY_ORDER = {"error": 3, "warn": 2, "ok": 1, None: 0}
 
 
 def group_tasks(name, jobs, expanded=()):
-    """A category's rows, with tasks of the same array job folded into one row.
+    """A category's rows, with the rows of one array job kept together where
+    its first row sorts, and its tasks folded into one row.
 
-    Arrays whose ID is in `expanded` keep one row per task. A folded row has
-    `_tasks` (its jobs, in display order) and sums or summarizes their fields.
+    Arrays whose ID is in `expanded` keep one row per task; the first of them
+    is marked ▾. A folded row is marked ▸, has `_tasks` (its jobs, in display
+    order) and sums or summarizes their fields. Other rows of the array (the
+    record of tasks not started yet, the array job itself) follow its tasks.
     """
-    arrays = {}
+    members = {}
     for job in jobs:
-        key = job.get("_array_id")
-        if key and key[0] not in expanded:
-            arrays.setdefault(key[0], []).append(job)
+        if job.get("_array_job") is not None:
+            members.setdefault(job["_array_job"], []).append(job)
     rows = []
-    folded = set()
+    placed = set()
     for job in jobs:
-        key = job.get("_array_id")
-        tasks = arrays.get(key[0]) if key else None
-        if not tasks or len(tasks) < 2:
+        array = job.get("_array_job")
+        if array is None:
             rows.append(job)
-        elif key[0] not in folded:
-            folded.add(key[0])
-            rows.append(fold_tasks(name, key[0], sort_jobs(name, tasks)))
+            continue
+        if array in placed:
+            continue
+        placed.add(array)
+        group = members[array]
+        if len(group) < 2:
+            rows.extend(group)
+            continue
+        tasks = [row for row in group if row.get("_array_id")]
+        rest = [row for row in group if not row.get("_array_id")]
+        if len(tasks) < 2:
+            rows.extend(tasks + rest)
+        elif array in expanded:
+            rows.extend(
+                {**row, "_marker": "▾ " if index == 0 else "  "}
+                for index, row in enumerate(tasks + rest)
+            )
+        else:
+            rows.append(fold_tasks(name, array, tasks))
+            rows.extend(rest)
     return rows
 
 
@@ -1233,30 +1679,102 @@ def fold_tasks(name, array_id, tasks):
     row = dict(first)
     count = len(tasks)
     row["job_id"] = f"{array_id}_[{task_ranges(t['_array_id'][1] for t in tasks)}]"
-    row["name"] = f"{first['name']} ×{count}"
-    row["cpus"] = str(sum(task["_cpus"] for task in tasks))
+    row["_marker"] = "▸ "
+    row["resources"] = f"{first['resources']} ×{count}".strip()
     row["_cpus"] = sum(task["_cpus"] for task in tasks)
     row["_mem"] = sum(task["_mem"] for task in tasks)
-    row["mem"] = format_memory(row["_mem"])
     row["_gpus"] = sum(task["_gpus"] for task in tasks)
-    row["gpus"] = f"{first['gpus']} each" if first["gpus"] else ""
     row["nodes"] = ",".join(dict.fromkeys(t["nodes"] for t in tasks if t["nodes"]))
     fractions = [t["_fraction"] for t in tasks if t["_fraction"] is not None]
     if fractions and name == "RUNNING":
-        row["progress"] = progress_bar(sum(fractions) / len(fractions))
+        # The task nearest its limit speaks for the row.
+        nearest = max(tasks, key=lambda t: t["_fraction"] or 0)
+        row["progress"] = nearest["progress"]
+        row["end_time"] = nearest["end_time"]
         row["_fraction"] = max(fractions)
+        row["_glyph_style"] = nearest["_glyph_style"]
     if name == "OTHER":
         counts = {}
         for task in tasks:
             counts[task["state_label"]] = counts.get(task["state_label"], 0) + 1
-        row["state_label"] = ", ".join(f"{n} {label}" for label, n in counts.items())
-        row["exit"] = row["ran"] = row["log"] = ""
+        row["outcome"] = ", ".join(f"{n} {label}" for label, n in counts.items())
+        # The longest task speaks for how long the array's tasks ran.
+        ran = [task["_ran"] for task in tasks if task.get("_ran") is not None]
+        row["ran"] = f"≤{format_duration(max(ran))}" if ran else ""
+        row["note"] = ""
     row["_severity"] = max(
         (task["_severity"] for task in tasks), key=SEVERITY_ORDER.__getitem__
     )
     row["_tasks"] = tasks
     row["_array_id"] = None
     return row
+
+
+def group_users(name, rows, expanded=(), first=()):
+    """Rows of all users' jobs, one ▸ row per user; `expanded` users show
+    their jobs under it. Users in `first` (yours) come first, the rest by
+    the CPUs they use or ask for, then by name.
+
+    A user's row has `_group` (the user) and `_members` (their rows).
+    """
+    by_user = {}
+    for row in rows:
+        by_user.setdefault(row["user"], []).append(row)
+
+    def weight(user):
+        members = by_user[user]
+        return (user not in first, -sum(r["_cpus"] for r in members), user)
+
+    grouped = []
+    for user in sorted(by_user, key=weight):
+        members = by_user[user]
+        jobs = sum(len(r.get("_tasks", ())) or 1 for r in members)
+        gpus = sum(r["_gpus"] for r in members)
+        resources = format_resources(
+            sum(r["_cpus"] for r in members),
+            format_memory(memory)
+            if (memory := sum(r["_mem"] for r in members))
+            else "",
+            plural(gpus, "GPU") if gpus else "",
+        )
+        group = {
+            "job_id": "",
+            "name": user or "?",
+            "user": user,
+            "title": "",
+            "resources": resources,
+            "glyph": "",
+            "_glyph_style": "",
+            "_marker": "▾ " if user in expanded else "▸ ",
+            "_summary": plural(jobs, "job"),
+            "_group": user,
+            "_members": members,
+            "_severity": max(
+                (r["_severity"] for r in members), key=SEVERITY_ORDER.__getitem__
+            ),
+            "_cpus": sum(r["_cpus"] for r in members),
+            "_mem": sum(r["_mem"] for r in members),
+            "_gpus": gpus,
+        }
+        if name == "OTHER":
+            words = {"ok": "completed", "error": "failed", "warn": "cancelled"}
+            counts = {}
+            for r in members:
+                for task in r.get("_tasks") or [r]:
+                    word = words.get(task["_severity"], "other")
+                    counts[word] = counts.get(word, 0) + 1
+            group["outcome"] = ", ".join(
+                f"{counts[word]} {word}"
+                for word in ("completed", "failed", "cancelled", "other")
+                if word in counts
+            )
+            group["resources"] = ""
+            # The summary is news only on the jobs themselves.
+            group["_severity"] = None
+        grouped.append(group)
+        if user in expanded:
+            grouped.extend({**r, "_indent": True} for r in members)
+    return grouped
 
 
 def job_key(job):
@@ -1329,7 +1847,10 @@ def fetch_snapshot(show_all=False, username=None, host=None, config=None, now=No
     Returns a dict with `jobs`, `shares` and per-tool `problems`.
     """
     now = time.time() if now is None else now
-    stdout = run_squeue(show_all=show_all, username=username, host=host)
+    idle_wanted = bool((config or {}).get("idle_nodes"))
+    stdout = run_squeue(
+        show_all=show_all, username=username, host=host, idle=idle_wanted
+    )
     homes, sections, stdout = split_sections(stdout)
     if not homes and not host:
         homes = local_homes()
@@ -1338,13 +1859,179 @@ def fetch_snapshot(show_all=False, username=None, host=None, config=None, now=No
     shares, sshare_problem = parse_sshare(sections.get("sshare"))
     prefixes = path_prefixes(config, homes)
     gpu_types = (config or {}).get("gpu_types", ())
+    jobs = [normalize_job(job, prefixes, now, priorities, gpu_types) for job in jobs]
+    resolve_dependencies(jobs, now)
+    idle, sinfo_problem = (
+        parse_sinfo(sections.get("sinfo")) if idle_wanted else ({}, None)
+    )
+    for job in jobs:
+        if classify_job(job) == "PENDING":
+            # Free capacity only matters to jobs waiting their turn, not to
+            # held ones or ones waiting for other jobs.
+            waiting = job.get("_routine")
+            job["_idle"] = describe_idle(idle, job_partitions(job)) if waiting else ""
+            job["_fairshare"] = job_fairshare(job, shares)
     return {
-        "jobs": [
-            normalize_job(job, prefixes, now, priorities, gpu_types) for job in jobs
-        ],
+        "jobs": jobs,
         "shares": shares,
-        "problems": {"sshare": sshare_problem, "sprio": sprio_problem},
+        "idle": idle,
+        "problems": {
+            "sshare": sshare_problem,
+            "sprio": sprio_problem,
+            "sinfo": sinfo_problem,
+        },
     }
+
+
+def parse_sinfo(text):
+    """`sinfo -h -o SINFO_FORMAT` rows -> ({partition: counts}, problem)."""
+    idle = {}
+    for line in (text or "").splitlines():
+        parts = line.strip().split("|")
+        if len(parts) != 3:
+            continue
+        try:
+            _a, nodes_idle, _o, nodes_total = map(int, parts[1].split("/"))
+            _a, cpus_idle, _o, _t = map(int, parts[2].split("/"))
+        except ValueError:
+            continue
+        idle[parts[0]] = {
+            "nodes": nodes_idle,
+            "total": nodes_total,
+            "cpus": cpus_idle,
+        }
+    return idle, None if idle else first_line(text)
+
+
+def job_partitions(job):
+    """The partitions a job may run in (a pending job can list several)."""
+    return [name for name in job.get("partition", "").split(",") if name]
+
+
+def describe_idle(idle, partitions):
+    """`gpu: 340 CPUs free, 2 of 40 nodes idle`, for each partition known to
+    sinfo. Free CPUs first: a small job fits on a partly used node."""
+    parts = []
+    for name in partitions:
+        counts = idle.get(name)
+        if counts is None:
+            continue
+        parts.append(
+            f"{name}: {plural(counts['cpus'], 'CPU')} free, "
+            f"{counts['nodes']} of {counts['total']} nodes idle"
+        )
+    return "; ".join(parts)
+
+
+def build_sacct_script(hours, username=None):
+    """Script: home markers, then sacct for jobs that finished in the last
+    `hours` (yours, or `username`'s)."""
+    command = [
+        "sacct",
+        "-X",
+        "-n",
+        "-P",
+        "-S",
+        f"now-{int(hours)}hours",
+        "-E",
+        "now",
+        "-s",
+        SACCT_STATES,
+        "-o",
+        ",".join(SACCT_FIELDS),
+    ]
+    if username:
+        command += ["-u", username]
+    home = shlex.quote(REMOTE_HOME_MARKER)
+    return "; ".join(
+        [
+            (
+                f"printf '%s%s\\n%s%s\\n' {home} \"$HOME\" {home} "
+                '"$(cd 2>/dev/null && pwd -P)"'
+            ),
+            optional_section("sacct", shlex.join(command)),
+        ]
+    )
+
+
+def fetch_history(hours, username=None, host=None, config=None, now=None):
+    """Jobs that finished in the last `hours`, from sacct, normalized.
+
+    Returns (jobs, problem); one extra command, made once, on request.
+    """
+    now = time.time() if now is None else now
+    script = build_sacct_script(hours, username)
+    if host:
+        cmdline = ["ssh", host, shlex.join(["sh", "-lc", script])]
+    else:
+        cmdline = ["sh", "-c", script]
+    description = "sacct" + (f" on {host}" if host else "")
+    homes, sections, _rest = split_sections(
+        run_command(cmdline, description, "read the job history")
+    )
+    if not homes and not host:
+        homes = local_homes()
+    raw, problem = parse_sacct(sections.get("sacct"))
+    prefixes = path_prefixes(config, homes)
+    gpu_types = (config or {}).get("gpu_types", ())
+    return [normalize_job(job, prefixes, now, None, gpu_types) for job in raw], problem
+
+
+def sacct_time(text):
+    """`2026-11-28T15:00:00` -> epoch seconds; None for Unknown or None."""
+    try:
+        return int(datetime.fromisoformat(text.strip()).timestamp())
+    except ValueError:
+        return None
+
+
+def parse_sacct(text):
+    """`sacct -P` rows (SACCT_FIELDS) -> (squeue-like job dicts, problem)."""
+    jobs = []
+    for line in (text or "").splitlines():
+        parts = line.rstrip("\n").split("|")
+        if len(parts) != len(SACCT_FIELDS) or not parts[0].isdigit():
+            continue
+        row = dict(zip(SACCT_FIELDS, parts, strict=True))
+        end = sacct_time(row["End"])
+        if end is None:
+            continue
+        job = {
+            "job_id": int(row["JobIDRaw"]),
+            "name": row["JobName"],
+            "job_state": [row["State"].split()[0] if row["State"] else ""],
+            "user_name": row["User"],
+            "current_working_directory": row["WorkDir"],
+            "partition": row["Partition"],
+            "nodes": "" if row["NodeList"] == "None assigned" else row["NodeList"],
+            "start_time": sacct_time(row["Start"]),
+            "end_time": end,
+        }
+        array = re.fullmatch(r"(\d+)_(\d+)", row["JobID"])
+        if array:
+            job["array_job_id"] = int(array.group(1))
+            job["array_task_id"] = int(array.group(2))
+        het = re.fullmatch(r"(\d+)\+(\d+)", row["JobID"])
+        if het:
+            job["het_job_id"] = int(het.group(1))
+            job["het_job_offset"] = int(het.group(2))
+        if row["Timelimit"] == "UNLIMITED":
+            job["time_limit"] = {"set": True, "infinite": True, "number": 0}
+        elif (seconds := cpu_seconds(row["Timelimit"])) is not None:
+            job["time_limit"] = int(seconds // 60)
+        if row["AllocCPUS"].isdigit():
+            job["cpus"] = int(row["AllocCPUS"])
+        memory = re.sub(r"[cn]$", "", row["ReqMem"])
+        if memory:
+            job["tres_req_str"] = f"mem={memory}"
+        code, _sep, signal = row["ExitCode"].partition(":")
+        if code.isdigit():
+            job["exit_code"] = {
+                "return_code": int(code),
+                "signal": {"id": int(signal)} if signal.isdigit() else {},
+            }
+        jobs.append(job)
+    return jobs, None if jobs else first_line(text)
 
 
 def classify_job(job):
@@ -1376,14 +2063,14 @@ def truncate_right(text, max_width):
     return text[: max_width - 1] + "…"
 
 
-# Columns cut to a maximum width, and how: paths keep their end, the rest
-# their start. Wider tables scroll sideways.
+# Columns cut to a maximum width, and how: paths keep their end, job IDs their
+# closing bracket, the rest their start.
 CAPPED = {
     "job_id": MAX_JOB_ID_WIDTH,
     "cwd": MAX_CWD_WIDTH,
-    "log": MAX_CWD_WIDTH,
-    "name": MAX_NAME_WIDTH,
+    "title": MAX_TITLE_WIDTH,
     "reason": MAX_REASON_WIDTH,
+    "note": MAX_NOTE_WIDTH,
 }
 
 
@@ -1396,59 +2083,111 @@ def truncate_job_id(text, max_width):
     return truncate_right(text, max_width)
 
 
-CUT = {"cwd": truncate_left, "log": truncate_left, "job_id": truncate_job_id}
+CUT = {"cwd": truncate_left, "job_id": truncate_job_id}
 
 
-def category_fields(name, show_user=False, columns=()):
-    """A category's columns, with a User column after Name when requested.
-
-    Columns in OPTIONAL_COLUMNS appear only when listed in `columns`.
-    """
-    fields = [
+def category_fields(name, columns=()):
+    """A category's columns; those in OPTIONAL_COLUMNS only when in `columns`."""
+    return [
         (key, header)
         for key, header in CATEGORIES[name]["fields"]
         if key not in OPTIONAL_COLUMNS or key in columns
     ]
-    if show_user:
-        index = next(i for i, (key, _header) in enumerate(fields) if key == "name")
-        fields.insert(index + 1, ("user", "User"))
-    return fields
+
+
+def category_rows(
+    name, jobs, expanded=(), summaries=None, by_user=False, users=(), first=()
+):
+    """A category's rows in display order: sorted, arrays folded, each array
+    row with its progress (`summaries`, from array_summaries), and with
+    `by_user` one row per user (`users` expanded, `first` on top)."""
+    rows = group_tasks(name, sort_jobs(name, jobs), expanded)
+    summaries = summaries or {}
+    rows = [
+        {**row, "_summary": summaries[row["_array_job"]]}
+        if row.get("_array_job") in summaries
+        else row
+        for row in rows
+    ]
+    if by_user:
+        rows = group_users(name, rows, users, first)
+    return rows
+
+
+def title_parts(job):
+    """The Name cell as (text, style name) parts: marker, name, then faint
+    context (the end of the path for repeated names, array progress)."""
+    parts = []
+    if job.get("_indent"):
+        parts.append(("  ", ""))
+    if job.get("_marker"):
+        parts.append((job["_marker"], "muted"))
+    parts.append(
+        (
+            truncate_right(job.get("name", ""), MAX_NAME_WIDTH),
+            "bold" if job.get("_group") else "",
+        )
+    )
+    for extra in (job.get("_where"), job.get("_summary")):
+        if extra:
+            parts.append(("  " + extra, "muted"))
+    return parts
 
 
 def cell(job, key, widths):
     """One plain-text table cell, cut to its width if it has one."""
-    value = job.get(key, "")
+    if key == "title":
+        value = "".join(text for text, _style in title_parts(job))
+    else:
+        value = job.get(key, "")
     if key in widths and len(value) > widths[key]:
         return CUT.get(key, truncate_right)(value, widths[key])
     return value
 
 
+def near_limit(job):
+    return (job.get("_fraction") or 0) >= NEAR_LIMIT
+
+
 def cell_style(job, key):
-    """Highlight what needs attention: failures, blocked jobs, near limits."""
-    if key == "glyph":
-        return job.get("_glyph_style", "")
+    """Style for a cell: what needs attention stands out, routine fades."""
     severity = job.get("_severity")
-    if severity and key in ("reason", "state_label"):
-        return SEVERITY_STYLES[severity]
-    if severity == "error" and key == "exit":
-        return SEVERITY_STYLES[severity]
-    if key in ("progress", "time_left") and (job.get("_fraction") or 0) >= NEAR_LIMIT:
-        return "yellow"
+    if key == "glyph":
+        return resolve_style(job.get("_glyph_style", ""))
+    if key == "reason":
+        if severity == "error":
+            return resolve_style("error")
+        return resolve_style("muted") if job.get("_routine") else ""
+    if key == "outcome" and severity == "error":
+        return resolve_style("error")
+    if key in ("job_id", "waiting", "time_limit"):
+        return resolve_style("muted")
+    if key == "time_left" and near_limit(job):
+        return "bold"
     return ""
 
 
 def job_cell(job, key, widths=CAPPED):
-    """A styled cell for Rich tables and the interactive view."""
-    if key == "progress" and job.get(key):
-        # Done part in color (yellow near the limit), the rest faint.
-        bar, percent = job[key][:PROGRESS_WIDTH], job[key][PROGRESS_WIDTH:]
+    """A styled cell for the interactive view."""
+    if key == "progress" and job.get(key, "").startswith((BAR_DONE, BAR_LEFT)):
+        # Done part in color (yellow near the limit), the rest faint, then
+        # the time left, bold near the limit.
+        bar, left = job[key][:PROGRESS_WIDTH], job[key][PROGRESS_WIDTH:]
         filled = bar.count(BAR_DONE)
         return Text.assemble(
-            (bar[:filled], cell_style(job, key) or "green"),
-            (bar[filled:], "dim"),
-            (percent, cell_style(job, key)),
+            (bar[:filled], resolve_style("warn" if near_limit(job) else "running")),
+            (bar[filled:], resolve_style("muted")),
+            (left, "bold" if near_limit(job) else ""),
             no_wrap=True,
         )
+    if key == "title":
+        text = Text.assemble(
+            *((part, resolve_style(style)) for part, style in title_parts(job)),
+            no_wrap=True,
+        )
+        if key in widths and len(text) > widths[key]:
+            text.truncate(widths[key], overflow="ellipsis")
+        return text
     return Text(
         cell(job, key, widths),
         style=cell_style(job, key),
@@ -1463,6 +2202,63 @@ def fit_widths(fields, jobs):
         key: max([len(header)] + [len(cell(job, key, CAPPED)) for job in jobs])
         for key, header in fields
     }
+
+
+def shown_fields(fields, rows):
+    """The fields without columns that are empty in every row."""
+    return [
+        (key, header)
+        for key, header in fields
+        if key in ALWAYS_SHOWN or any(row.get(key) for row in rows)
+    ]
+
+
+def table_width(widths, keys):
+    """Width of a table: each column plus one cell of padding on either side."""
+    return sum(widths[key] + 2 for key in keys)
+
+
+def fit_columns(fields, widths, available):
+    """Make a table fit `available` cells: shrink paths and node lists, drop the
+    least useful columns, shrink names and reasons, then drop more (DROP_ORDER).
+
+    Returns (fields, widths, headers of dropped columns). A table that still
+    does not fit scrolls sideways.
+    """
+    widths = dict(widths)
+    keys = [key for key, _header in fields]
+    dropped = []
+
+    def excess():
+        return table_width(widths, keys) - available
+
+    def shrink(names):
+        for key in names:
+            if key in keys and excess() > 0:
+                widths[key] = max(SHRINK_TO[key], widths[key] - excess())
+
+    def drop(below):
+        for key in sorted(
+            (k for k in keys if DROP_ORDER.get(k, math.inf) < below),
+            key=DROP_ORDER.__getitem__,
+        ):
+            if excess() <= 0:
+                return
+            keys.remove(key)
+            dropped.append(key)
+
+    shrink(("cwd", "nodes"))
+    drop(30)
+    shrink(("title",))
+    drop(50)
+    shrink(("reason",))
+    drop(math.inf)
+    headers = dict(fields)
+    return (
+        [(key, headers[key]) for key in keys],
+        {key: widths[key] for key in keys},
+        [headers[key] for key in dropped],
+    )
 
 
 def align_widths(tables):
@@ -1494,22 +2290,73 @@ def align_widths(tables):
     }
 
 
-def category_title(name, shown, total=None):
-    """`Running  3`, or `Pending  2 of 12` when filtered."""
-    spec = CATEGORIES[name]
+def category_title(name, shown, total=None, note=None, width=None):
+    """A section rule: `── Running · 3 ───── note ──`, `Pending · 2 of 12` when
+    filtered. Without a width there is no rule to the right."""
     count = f"{shown} of {total}" if total is not None and total != shown else shown
-    return Text.assemble(
-        (spec["title"], f"bold {spec['color']}"), (f"  {count}", "dim")
+    muted = resolve_style("muted")
+    text = Text.assemble(
+        ("── ", muted),
+        (CATEGORIES[name]["title"], "bold"),
+        (f" · {count} ", muted),
     )
+    tail = Text()
+    if note:
+        tail.append(" ")
+        tail.append_text(note)
+        tail.append(" ──", style=muted)
+    if width:
+        room = width - len(text)
+        if len(tail) > room:
+            # Notes give way before the line wraps.
+            tail.truncate(max(room, 0), overflow="ellipsis")
+        text.append("─" * (room - len(tail)), style=muted)
+    text.append_text(tail)
+    return text
+
+
+FAIRSHARE_MEANINGS = (
+    (0.5, "good", "you have used less than your share, so your jobs rank higher"),
+    (0.2, "fair", "you have used about your share"),
+    (0.0, "low", "you have used more than your share, so your jobs rank lower"),
+)
 
 
 def fairshare_verdict(value):
-    """A word and a color for a fair share value."""
-    if value >= 0.5:
-        return "good", "green"
-    if value >= 0.2:
-        return "fair", "yellow"
-    return "low", "red"
+    """A word and what it means for a fair share value."""
+    for threshold, word, meaning in FAIRSHARE_MEANINGS:
+        if value >= threshold:
+            return word, meaning
+    return FAIRSHARE_MEANINGS[-1][1:]
+
+
+def fairshare_note(shares):
+    """`fair share low`, per account if there are several. What it means is
+    in each pending job's details (`_fairshare`)."""
+    if not shares:
+        return None
+    muted = resolve_style("muted")
+    text = Text("fair share", style=muted)
+    for index, row in enumerate(shares):
+        word, _meaning = fairshare_verdict(row["fairshare"])
+        text.append("," if index else "", style=muted)
+        if len(shares) > 1:
+            text.append(f" {row['account']}", style=muted)
+        text.append(f" {word}", style="bold")
+    return text
+
+
+def job_fairshare(job, shares):
+    """`low: you have used more than your share, so your jobs rank lower` for
+    a pending job of a user whose sshare row we have, else ""."""
+    account = (job.get("_raw") or {}).get("account")
+    rows = [row for row in shares if row["user"] == job["user"]]
+    # The job's own account if sshare lists it, else the user's first.
+    rows.sort(key=lambda row: row["account"] != account)
+    if not rows:
+        return ""
+    word, meaning = fairshare_verdict(rows[0]["fairshare"])
+    return f"{word}: {meaning}"
 
 
 def plural(count, noun):
@@ -1517,39 +2364,16 @@ def plural(count, noun):
     return f"{count} {noun}{'' if count == 1 else 's'}"
 
 
-def render_title(host, now):
-    """`sjobs · HOST · Wed 14:32`."""
-    when = datetime.fromtimestamp(now).strftime("%a %H:%M")
-    return Text.assemble(("sjobs", "bold"), f" · {host or 'local'} · {when}")
+def scope_label(show_all=False, username=None):
+    if username:
+        return f"{username}'s jobs"
+    return "all users" if show_all else "my jobs"
 
 
-def attention_lines(grouped, limit=3, own=None):
-    """Pending jobs that cannot start without the user doing something.
-
-    `own` limits them to these users' jobs.
-    """
-    blocked = [
-        job
-        for job in grouped["PENDING"]
-        if job["_severity"] == "error" and (own is None or job["user"] in own)
-    ]
-    lines = [
-        Text.assemble(
-            ("! ", "bold red"),
-            (job["job_id"], "bold"),
-            f" {job['name']}: ",
-            (job["reason"], "red"),
-        )
-        for job in blocked[:limit]
-    ]
-    if len(blocked) > limit:
-        lines.append(Text(f"  and {len(blocked) - limit} more", style="red"))
-    return lines
-
-
-def render_summary(grouped, snapshot, host, now, show_user=False):
-    """One header line, then blocked jobs and notes about missing data."""
-    line = Text.assemble(("sjobs", "bold"), (f"  {host or 'local'}", "dim"))
+def render_header(grouped, host, scope, shares=None):
+    """`marc3a · my jobs   using 80 CPUs · 144G · 1 GPU · fair share low`."""
+    muted = resolve_style("muted")
+    line = Text.assemble((host or "local", "bold"), (f" · {scope}", muted))
     running = grouped["RUNNING"]
     if running:
         totals = [plural(sum(job["_cpus"] for job in running), "CPU")]
@@ -1559,46 +2383,126 @@ def render_summary(grouped, snapshot, host, now, show_user=False):
         gpus = sum(job["_gpus"] for job in running)
         if gpus:
             totals.append(plural(gpus, "GPU"))
-        line.append_text(
-            Text.assemble(
-                "   ",
-                (GLYPHS["RUNNING"][0], GLYPHS["RUNNING"][1]),
-                f" {len(running)} running ",
-                (f"{' · '.join(totals)}", "dim"),
-            )
-        )
-    if grouped["PENDING"]:
-        line.append(f"   {GLYPHS['PENDING'][0]} {len(grouped['PENDING'])} pending")
-    if grouped["OTHER"]:
-        line.append(f"   · {len(grouped['OTHER'])} finished")
-    if not any(grouped.values()):
-        line.append("   no jobs", style="dim")
-    shares = snapshot["shares"]
-    for row in shares:
-        verdict, color = fairshare_verdict(row["fairshare"])
-        label = f" {row['account']}" if len(shares) > 1 else ""
-        line.append_text(
-            Text.assemble(
-                ("   fair share", "dim"),
-                label,
-                " ",
-                (f"{row['fairshare']:.3f} {verdict}", f"bold {color}"),
-            )
-        )
-    line.append(f"   {datetime.fromtimestamp(now):%H:%M}", style="dim")
-    # With other users' jobs shown, only your own blocked jobs are news.
-    own = {row["user"] for row in shares} if show_user else None
-    lines = [line, *attention_lines(grouped, own=own)]
+        line.append("   using ", style=muted)
+        line.append(" · ".join(totals))
+    elif any(grouped.values()):
+        line.append("   nothing running", style=muted)
+    fairshare = fairshare_note(shares)
+    if fairshare is not None:
+        line.append(" · " if running else "   ", style=muted)
+        line.append_text(fairshare)
+    return line
 
+
+def render_status(fetched_at, seconds_left=None, busy=False, failed=False):
+    """`updated 16:02 · next in 0:42`; `updating…` during a fetch."""
+    muted = resolve_style("muted")
+    text = Text()
+    if fetched_at is not None:
+        text.append(f"updated {datetime.fromtimestamp(fetched_at):%H:%M}", style=muted)
+    if failed:
+        text.append(" · " if text else "")
+        text.append("update failed", style=resolve_style("error"))
+    if busy:
+        text.append(" · " if text else "")
+        text.append("updating…", style=muted)
+    elif seconds_left is not None:
+        text.append(" · " if text else "")
+        minutes, seconds = divmod(max(int(seconds_left), 0), 60)
+        text.append(f"next in {minutes}:{seconds:02d}", style=muted)
+    return text
+
+
+# Failed jobs stay in the attention lines for this long after they end.
+RECENT_FAILURE = 3600
+
+
+def attention_lines(grouped, now, own=None):
+    """Jobs that need the user, most urgent first: running jobs about to hit
+    their time limit, pending jobs that will never start, recent failures.
+    One line per kind: a job by name, or several by count.
+
+    `own` limits them to these users' jobs.
+    """
+    muted = resolve_style("muted")
+    error = resolve_style("error")
+
+    def mine(job):
+        return own is None or job["user"] in own
+
+    def ended_recently(job):
+        ended = -job["_ended"] if job["_ended"] != math.inf else None
+        return ended is not None and now - ended < RECENT_FAILURE
+
+    def names(jobs, limit=3):
+        shown = ", ".join(job["name"] or job["job_id"] for job in jobs[:limit])
+        return shown + (", …" if len(jobs) > limit else "")
+
+    def one(glyph, job, *rest):
+        return Text.assemble(
+            glyph,
+            " ",
+            (job["name"] or job["job_id"], "bold"),
+            (f" {job['job_id']}" if job["name"] else "", muted),
+            " ",
+            *rest,
+        )
+
+    def several(glyph, jobs, words):
+        return Text.assemble(
+            glyph,
+            " ",
+            (f"{len(jobs)} jobs", "bold"),
+            f" {words}: ",
+            (names(jobs), muted),
+        )
+
+    warn = ("●", resolve_style("warn"))
+    cross = ("✗", error)
+    lines = []
+    closing = [j for j in grouped["RUNNING"] if near_limit(j) and mine(j)]
+    if len(closing) == 1:
+        job = closing[0]
+        lines.append(
+            one(
+                warn,
+                job,
+                f"reaches its time limit {job['end_time']} ({job['time_left']} left)",
+            )
+        )
+    elif closing:
+        lines.append(several(warn, closing, "are about to reach their time limit"))
+    blocked = [j for j in grouped["PENDING"] if j["_severity"] == "error" and mine(j)]
+    if len(blocked) == 1:
+        lines.append(one(cross, blocked[0], (blocked[0]["reason"], error)))
+    elif blocked:
+        lines.append(several(cross, blocked, "will never start"))
+    failed = [
+        j
+        for j in grouped["OTHER"]
+        if j["_severity"] == "error" and ended_recently(j) and mine(j)
+    ]
+    if len(failed) == 1:
+        job = failed[0]
+        note = f" · {job['note']}" if job["note"] else ""
+        lines.append(one(cross, job, (job["outcome"], error), note))
+    elif failed:
+        lines.append(several(cross, failed, "failed in the last hour"))
+    return lines
+
+
+def render_notes(grouped, snapshot):
+    """Notes about data that could not be read."""
     problems = snapshot["problems"]
     notes = []
-    if problems.get("sshare"):
+    if problems.get("sshare") and grouped["PENDING"]:
         notes.append(f"fair share unavailable: {problems['sshare']}")
+    if problems.get("sinfo"):
+        notes.append(f"idle nodes unavailable: {problems['sinfo']}")
     # sprio reports an error when there is nothing pending; only then is it news.
     if problems.get("sprio") and grouped["PENDING"]:
         notes.append(f"priority factors unavailable: {problems['sprio']}")
-    lines.extend(Text(note, style="dim") for note in notes)
-    return Text("\n").join(lines)
+    return [Text(note, style=resolve_style("muted")) for note in notes]
 
 
 def group_jobs(jobs):

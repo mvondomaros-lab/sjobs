@@ -60,16 +60,29 @@ path_prefixes = ["/scratch/", "/mnt/nfs/home/"]
 # Optional columns to always show (same as --columns).
 columns = ["cwd", "nodes"]
 # Color theme of the interactive view. "auto" (the default) uses your
-# terminal's own colors, light or dark; any Textual theme name also works.
+# terminal's own colors, light or dark; "ayu-light", "ayu-mirage",
+# "ayu-dark" and any Textual theme name also work.
 theme = "auto"
+# How the three tables share the window: "auto" (stacked while they fit,
+# else tabs), "stacked" or "tabs". `t` switches for the session.
+layout = "auto"
 # GPU model names to look for in job constraints, if sjobs does not
 # recognize yours (a100, a40, l40s, h200, rtxpro6000 and similar are built in).
 gpu_types = ["bigcard"]
+
+# Opt-in, off by default: each adds load on shared Slurm services.
+# Finished jobs of the last N hours (up to 720) from the accounting
+# database: one sacct call at startup, and again after switching back from
+# all users' jobs. Not used for all users' jobs.
+history_hours = 24
+# Free CPUs and idle nodes in the partitions your pending jobs wait for, in
+# their details; from sinfo, run within each refresh's single command.
+idle_nodes = true
 ```
 
-Each invocation runs one shell script, locally or over a single SSH connection. It
-calls `sshare` (your fair share), `sprio` (priority factors of pending jobs) and
-exactly one `squeue` query, which includes all job states still known to the
+Each refresh runs one shell script, locally or over a single SSH connection. It
+calls `sshare` (your fair share), `sprio` (priority factors of pending jobs),
+`sinfo` with `idle_nodes`, and exactly one `squeue` query, which includes all job states still known to the
 controller. Only `squeue` is required: if `sshare` or `sprio` is missing or fails
 (for example on clusters without the multifactor priority plugin), sjobs prints a
 short note instead. A stuck connection or `squeue` is stopped after 60 seconds.
@@ -78,42 +91,74 @@ sjobs is an interactive view that repeats this every `--interval` seconds
 (default 60, minimum 30); a failed refresh is shown and the last tables are
 kept. It needs a terminal.
 
+The footer lists the keys used most; `?` lists all of them.
+
 | Key | Action |
 |---|---|
 | `↑` `↓`, `1` `2` `3` | move through the jobs (across tables), jump to running / pending / finished |
-| `Enter` | details of the selected job |
-| `Space` | expand or fold the tasks of an array job |
+| `Enter` | show or hide the details of the selected row (a job, or a user's totals); `Esc` hides them too |
+| `h` | check a running job: when its output file was last written, memory peak and CPU use (`sstat`) |
+| `Space` | expand or fold an array job, or a user's jobs in the all-users view |
 | `l` | the end of the selected job's output file (`e` switches to errors) |
-| `/`, `Esc` | filter by job ID, name, user, path, partition or reason; clear |
-| `o` | choose optional columns |
-| `a` | switch between your jobs and all users' jobs |
-| `r` | refresh now |
+| `y` | copy the selected job's ID |
+| `/`, `Esc` | filter by job ID, name, user, path, partition or reason; clear (after closing the details) |
 | `c` | cancel the selected job with `scancel`, after asking `y`/`n` |
-| `?` | the keys and what sjobs's markers and colors mean |
+| `a` | switch between your jobs and all users' jobs |
+| `o` | choose optional columns |
+| `t` | tables one above the other, or as tabs |
+| `r` | refresh now |
+| `?` | the keys, the marks and how to read the tables |
 | `q` | quit |
 
 What else the view does:
 
-- **Status markers** start each row: `●` running (yellow near its time limit),
+- **Needs you first.** Under the header, one line each for running jobs about
+  to hit their time limit, pending jobs that will never start, and jobs that
+  failed in the last hour.
+- **Status marks** start each row: `●` running (yellow near its time limit),
   `○` pending, `!` held or waiting on something outside the queue, `✗` blocked
   for good or failed, `✓` completed.
-- **Array jobs** fold into one row per array (`500_[1-3,7]  sweep ×4`) with the
-  total CPUs and memory and the average progress; `Space` shows the tasks.
-- **Tabs** replace the stacked tables when they do not fit the window, for
-  example with `--all`.
+- **Finished jobs stay.** Slurm forgets finished jobs after a few minutes; sjobs
+  keeps those that end while it runs, until you quit.
+- **Array jobs** fold into one row per array (`▸ sweep  3/10 done`), with the
+  resources of one task times the number of tasks; `Space` shows the tasks, and
+  all rows of one array stay together.
+- **All users' jobs** (`--all`, `a`) come as one row per user with their totals,
+  yours first and open; `Space` opens or folds the others.
+- **Details pane.** `Enter` shows the selected row's details, following the
+  cursor: beside the tables in windows at least 150 columns wide, below them in
+  narrower ones, over them in windows under 20 rows. `Enter` or `Esc` hides it.
+  The tables have the whole window until then.
+- **Narrow windows** hide the least useful columns first (the ID, then limits
+  and waits) instead of cutting off the reasons; the section line says how many
+  are hidden. Columns that are empty for every row are left out.
+- **Tabs** replace the stacked tables when they do not fit the window; once
+  switched, they switch back only when the tables fit again, so a few new jobs
+  do not flip the layout back and forth.
 - **Changes are announced**: when a job starts or ends between refreshes, a
-  notification names it (failures in red). With `desktop_notifications = true` in the config, sjobs also
+  notification names it (failures in red) and its row stands out for a few
+  seconds. With `desktop_notifications = true` in the config, sjobs also
   asks the terminal for a desktop notification (OSC 9: iTerm2, Ghostty, WezTerm,
   kitty and others).
 
-Reading a log (`l`) and cancelling (`c`) each run one extra command (`tail` or
-`scancel`) when you ask for them.
+Reading a log (`l`), checking a job (`h`) and cancelling (`c`) each run one
+extra command (`tail`, `stat` and `sstat`, or `scancel`) when you ask for them.
+`sstat` asks the compute nodes, not the Slurm controller.
 
 The view takes its colors from your terminal: at startup it asks the terminal for
 its background, text color and 16-color palette and builds a theme from them, so
-it matches any light or dark terminal theme. Terminals that do not answer get
-Textual's light or dark theme. `Ctrl+P` offers other themes for the session, and
-`theme = "…"` in the config picks one permanently.
+it matches any light or dark terminal theme. Faint text is a gray mixed from
+your text and background colors, which stays readable on light themes. Text is
+never yellow or cyan, which are hard to read on light backgrounds; those colors
+only mark status signs and bars. Terminals that do not answer get Textual's light
+or dark theme. `Ctrl+P` offers other themes for the session (Ayu Light, Mirage
+and Dark among them), and `theme = "…"` in the config picks one permanently.
+
+sjobs leaves the mouse to your terminal, so you select and copy text (job IDs,
+paths, log lines) as in any other program; everything is done with keys. `y`
+copies the selected job's ID through the terminal's clipboard support (OSC 52),
+which also works over SSH; some terminals need it enabled (in iTerm2: Settings ›
+General › Selection › Applications in terminal may access clipboard).
 
 Avoid leaving it on all users' jobs (`--all` or `a`) for long, as that adds load
 on the Slurm controller.
@@ -131,63 +176,84 @@ Host mycluster
     ControlPersist 10m
 ```
 
-For older completed jobs, use `sacct`. See the
+For older completed jobs, set `history_hours` or use `sacct`. See the
 [squeue manual](https://slurm.schedmd.com/squeue.html) for details.
 
 ## Output
 
-A text rendering of the view:
+A text rendering of the view, 120 columns wide:
 
 ```
-sjobs  mycluster   ● 2 running 33 CPUs · 132G · 4 GPUs   ○ 2 pending   · 1 finished   fair share 0.016 low   14:32
-! 812399 post: dependency failed (after 812350 ok); will never start
+mycluster · my jobs   using 92 CPUs · 192G · 1 GPU · fair share low       updated 16:19 · next in 0:59
+● eq-npt 5002 reaches its time limit today 16:29 (9m left)
+✗ relax-big 5021 time limit exceeds the partition's maximum
+✗ 3 jobs failed in the last hour: md-long, analysis, plot
 
-Running  2
-   Job ID   Name      CPUs   Mem   GPUs              Progress            Left
-●  812345   md-run1     32  128G   4 x A100 (80GB)   ━─────────  13%   20h48m
-●  812346   prep         1    4G                     ━━━━━━━━━─  92%       9m
+── Running · 5 ──────────────────────────────────────────────────────────────────────────────────────────
+   Name               Resources           Time left           Ends          ID
+●  eq-npt             64c 128G            ━━━━━━━━━━ 9m       today 16:29   5002
+●  md run  run01      16c 16G A100·80GB   ━━━━━━━━━─ 1h39m    today 17:59   5001
+●  ▸ scan  0/10 done  4c 16G ×3           ━━━─────── 3h59m    today 20:19   5010_[0-2]
 
-Pending  2
-   Job ID   Name      CPUs   Mem   GPUs           Limit   Waiting   Starts    Why
-○  812398   md-run2     32  128G   1 x A100|A40   2d00h       35m   in 3h33m  behind higher-priority jobs
-✗  812399   post         4    8G                  1h00m       12m             dependency failed (after 812350 ok); will never start
+── Pending · 6 ──────────────────────────────────────────────────────────────────────────────────────────
+   Name               Resources          Limit   Waited   Why                                        ID
+○  queued             8c 32G A100|A40   12h00m   16h00m   in line                                    5022
+○  md run  run02      16c 16G A100      12h00m    5h00m   next, waiting for free nodes               5024
+!  debug              1c 2G                30m    3h00m   held by you                                5023
+○  scan  0/10 done    4c 16G             6h00m    2h00m   array task limit (%) reached               5010_[3-9]
+○  analysis  run01    2c 8G              2h00m    2h00m   after md run succeeds (ends today 17:59)   5020
+✗  relax-big          128c 256G          9d00h    2h00m   time limit exceeds the partition's maximum 5021
 
-Finished & other  1
-   Job ID   Name    State    Exit   Ran     Ended    Log
-✗  812350   md-eq   failed      1   2h03m   4m ago   proj/logs/md-eq-812350.log
+── Finished · 4 ─────────────────────────────────────────────────────────────────────────────────────────
+   Name               Outcome            Ran   Ended         Note               ID
+✗  plot               failed (exit 1)     1m   today 16:10   l shows the log    4993
+✗  analysis  run00    out of memory       3m   today 16:02   requested 4G       4992
+✗  md-long            timed out       12h00m   today 15:49   limit was 12h00m   4991
+✓  prep               completed        2h10m   today 15:29                      4990
 ```
 
 What the view shows:
 
-- **Header.** Job counts, the CPUs, memory and GPUs your running jobs hold, and
-  your fair share as `sshare` reports it, with a verdict (good from 0.5, fair from
-  0.2, low below). Pending jobs that will never start without your help are listed
-  under it in red.
-- **Running.** Progress against the time limit and the time left; yellow from 90%,
-  because Slurm stops the job at its limit.
-- **Pending.** The requested time limit, how long the job has waited, the
-  scheduler's estimated start (`in 3h33m`, when it has one), and **Why** it waits, in words:
-  red needs your action, yellow waits on a hold or unavailable nodes.
-- **Finished & other.** Finished jobs stay in squeue for a few minutes. They show
-  how they ended (red for failed, timed out, out of memory), the exit code or
-  signal, the run time and the output file. For older jobs, use `sacct`.
+- **Header.** The host, whose jobs, the CPUs, memory and GPUs your running jobs
+  hold, when the data was fetched and when the next refresh comes.
+- **Running.** A bar of the time limit used, with the time left (yellow from
+  90%, because Slurm stops the job at its limit), and the clock time it ends.
+- **Pending.** The requested time limit, how long the job has waited, Slurm's
+  estimated start (`~today 21:00`, only when it has one), and **Why** it waits,
+  in words. Routine reasons are faint (`in line`: jobs with a higher priority go
+  first; `next`: it has the highest priority and waits for nodes); red ones need
+  you. Jobs waiting on another job name it, with its state or end time. With
+  `idle_nodes`, the details of a job waiting its turn say how many CPUs are free
+  and nodes idle in the partitions it waits for (not for held jobs or ones
+  waiting on other jobs). The top line always shows your fair share in words
+  (good from 0.5, fair from 0.2, low below); a pending job's details say what it
+  means for that job.
+- **Finished.** How each job ended, exit code included, how long it ran, when it
+  ended, and a note on why it failed (`limit was 12h00m`, `requested 4G`). Its
+  details say what to change. With `history_hours`, it also lists the jobs that
+  finished in that many hours before sjobs started.
+- **Names** that repeat show the end of their directory (`md run  run01`), so
+  ten jobs called `run.sh` can be told apart.
+- **Details** (`Enter`) start with what matters for the job's state:
+  when a running job ends, why a pending one waits and what to do, why a
+  finished one ended as it did. Then resources, files and the job's identity.
 - **Optional columns** (`--columns`, `columns` in the config, `o` in the
   interactive view): `cwd` (working directory), `nodes`, `partition`, and
   `priority` (the priority of pending jobs with its weighted factors, e.g.
-  `17331 (partition 96%, fair share 2%, waiting time 1%)`). With `--all` or
-  `--user` the tables also get a User column.
+  `17331 (partition 96%, fair share 2%, waiting time 1%)`).
 
 Running jobs are sorted by end time, pending jobs by priority (then submission),
-and finished jobs most recent first. Long job IDs, names, reasons and paths are cut to a maximum width; tables wider
-than the window scroll sideways (`←` `→` or the mouse). Paths have your home directory and any
-`path_prefixes` removed.
+and finished jobs most recent first. Long job IDs, names, reasons and paths are
+cut to a maximum width. Paths have your home directory and any `path_prefixes`
+removed.
 
 Array tasks keep identifiers such as `1000_4` or `1000_[1-4]`, heterogeneous jobs
-show the component as `1000+0`. GPUs show the allocated models once a job runs
-(`1 x A100 (80GB)`), else the request with its scope (`1 x GPU / node`). A job
-that asks for an untyped `--gpus 1` and picks the model with `--constraint
-"a100|a40"` shows `1 x A100|A40`; a plain `1 x GPU` means any model. Times are
-relative to today (`today 18:05`, `Thu 09:12`) in your computer's timezone.
+show the component as `1000+0`. Resources are compact: `16c 16G A100·80GB` is 16
+CPUs, 16 GB of memory and one A100 with 80 GB. GPUs show the allocated models
+once a job runs, else the request with its scope (`2×GPU/node`). A job that asks
+for an untyped `--gpus 1` and picks the model with `--constraint "a100|a40"`
+shows `A100|A40`; a plain `GPU` means any model. Clock times are relative to
+today (`today 18:05`, `Thu 09:12`) in your computer's timezone.
 
 ## Development
 
