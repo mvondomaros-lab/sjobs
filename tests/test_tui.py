@@ -39,6 +39,9 @@ class AppTestCase(unittest.IsolatedAsyncioTestCase):
         table = app.query_one(f"#table-{name}")
         return [str(column.label) for column in table.columns.values()]
 
+    def footer(self, app):
+        return " ".join(str(key.render()) for key in app.query("FooterKey"))
+
     def row_counts(self, app):
         return [table.row_count for table in app.tables()]
 
@@ -124,6 +127,40 @@ class TuiTests(AppTestCase):
             self.assertEqual(self.row_counts(app), [1, 2, 1])
             self.assertTrue(app.is_running)
 
+    async def test_space_folds_arrays_and_enter_shows_details(self):
+        payload = json.loads(SNAPSHOT)
+        task = json.loads(json.dumps(payload["jobs"][0]))
+        task["job_id"] = 1002
+        task["array_task_id"]["number"] = 1
+        payload["jobs"].append(task)
+        self.run_mock.return_value = ok(script_output(json.dumps(payload)))
+        app = tui.SjobsApp()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.settle(app, pilot)
+            self.assertTrue(app.selected_job().get("_tasks"))
+            self.assertIn("Expand", self.footer(app))
+            self.assertNotIn("Fold", self.footer(app))
+            folded = self.row_counts(app)
+            # Enter opens the details even on a folded array row.
+            await pilot.press("enter")
+            self.assertIsInstance(app.screen, tui.JobDetail)
+            await pilot.press("escape")
+            self.assertEqual(self.row_counts(app), folded)
+            # Space expands and folds again.
+            await pilot.press("space")
+            self.assertEqual(self.row_counts(app)[0], folded[0] + 1)
+            self.assertIn("Fold", self.footer(app))
+            self.assertNotIn("Expand", self.footer(app))
+            # Fold works from any task of the array, not just the first.
+            await pilot.press("down", "space")
+            self.assertEqual(self.row_counts(app), folded)
+            self.assertTrue(app.selected_job().get("_tasks"))
+            # A plain job shows neither.
+            await pilot.press("down")
+            self.assertFalse(app.selected_job().get("_array_id"))
+            self.assertNotIn("Expand", self.footer(app))
+            self.assertNotIn("Fold", self.footer(app))
+
     async def test_enter_opens_details(self):
         app = tui.SjobsApp()
         async with app.run_test(size=SIZE) as pilot:
@@ -135,8 +172,6 @@ class TuiTests(AppTestCase):
             self.assertIn("/scratch_shared/demo/run 01", text)
             await pilot.press("escape")
             self.assertNotIsInstance(app.screen, tui.JobDetail)
-            await pilot.press("d")
-            self.assertIsInstance(app.screen, tui.JobDetail)
 
     async def test_cancel_needs_confirmation(self):
         app = tui.SjobsApp(host="cluster")

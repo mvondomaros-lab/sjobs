@@ -296,6 +296,10 @@ class JobTable(DataTable):
     """A category's table; ↓ on its last row and ↑ on its first move on to the
     next or previous table, so the stacked tables read as one list."""
 
+    # Enter selects the row, which opens the details; the label puts it in the
+    # footer, where DataTable's own hidden binding would otherwise hide it.
+    BINDINGS: ClassVar = [Binding("enter", "select_cursor", "Details")]
+
     def action_cursor_down(self):
         at_end = self.cursor_row >= self.row_count - 1
         if not (at_end and self.app.move_between_tables(self, 1)):
@@ -327,7 +331,7 @@ class TextScreen(ModalScreen):
 class JobDetail(TextScreen):
     """The fields of one job worth reading."""
 
-    BINDINGS: ClassVar = [Binding("escape,q,enter,d", "dismiss", "Close")]
+    BINDINGS: ClassVar = [Binding("escape,q,enter", "dismiss", "Close")]
 
     def __init__(self, job):
         super().__init__(f"Job {job['job_id']}  {job['name']}", detail_text(job))
@@ -557,9 +561,10 @@ class SjobsApp(App):
         Binding("question_mark", "help", "Help"),
         Binding("slash", "filter", "Filter"),
         Binding("escape", "clear_filter", "Clear filter", show=False),
-        Binding("d", "details", "Details"),
         Binding("l", "log", "Log"),
-        Binding("space", "toggle_array", "Expand", show=False),
+        # Space has two bindings; check_action shows the one for the row.
+        Binding("space", "expand_array", "Expand"),
+        Binding("space", "fold_array", "Fold"),
         Binding("o", "columns", "Columns"),
         Binding("a", "toggle_all", "Mine/all"),
         Binding("r", "refresh_now", "Refresh"),
@@ -571,7 +576,7 @@ class SjobsApp(App):
     KEYS = (
         ("↑ ↓", "move through the jobs, across tables"),
         ("1 2 3", "jump to running, pending, finished"),
-        ("Enter, d", "details of the selected job"),
+        ("Enter", "details of the selected job"),
         ("Space", "expand or fold the tasks of an array job"),
         ("l", "end of the selected job's output file"),
         ("/", "filter by ID, name, user, path, partition or reason"),
@@ -636,8 +641,38 @@ class SjobsApp(App):
         yield Footer()
 
     def check_action(self, action, parameters):
-        """While a dialog is open, only quitting reaches the app."""
-        return action == "quit" or not isinstance(self.screen, ModalScreen)
+        """While a dialog is open, only quitting reaches the app. Expand and
+        Fold only apply to (and only show in the footer for) array rows."""
+        if isinstance(self.screen, ModalScreen):
+            return action == "quit"
+        if action == "expand_array":
+            return self.folded_array() is not None
+        if action == "fold_array":
+            return self.expanded_array() is not None
+        return True
+
+    def folded_array(self):
+        """The array ID of the selected row if it is a folded array job."""
+        job = self.selected_job()
+        if job is not None and job.get("_tasks"):
+            return job["_tasks"][0]["_array_id"][0]
+        return None
+
+    def expanded_array(self):
+        """The array ID of the selected row if it is a task of an expanded
+        array job."""
+        job = self.selected_job()
+        if job is not None and not job.get("_tasks") and job.get("_array_id"):
+            array_id = job["_array_id"][0]
+            if array_id in self.expanded:
+                return array_id
+        return None
+
+    def on_data_table_row_highlighted(self, _event):
+        self.refresh_bindings()
+
+    def on_descendant_focus(self, _event):
+        self.refresh_bindings()
 
     def on_mount(self):
         ScrollBar.renderer = ThinScrollBarRender
@@ -777,6 +812,7 @@ class SjobsApp(App):
             )
         if not isinstance(focused, DataTable | Input) or not focused.display:
             self.focus_first_table()
+        self.refresh_bindings()
 
     def update_layout(self, rows):
         """Stacked tables while they fit, else tabs with one category each."""
@@ -920,16 +956,17 @@ class SjobsApp(App):
         self.timer.reset()
         self.refresh_jobs()
 
-    def action_toggle_array(self):
-        job = self.selected_job()
-        array_id = None
-        if job is not None and job.get("_tasks"):
-            array_id = job["_tasks"][0]["_array_id"][0]
-            self.expanded.add(array_id)
-        elif job is not None and job.get("_array_id"):
-            array_id = job["_array_id"][0]
-            self.expanded.discard(array_id)
+    def action_expand_array(self):
+        array_id = self.folded_array()
         if array_id is not None:
+            self.expanded.add(array_id)
+            self.redraw()
+            self.select_array(array_id)
+
+    def action_fold_array(self):
+        array_id = self.expanded_array()
+        if array_id is not None:
+            self.expanded.discard(array_id)
             self.redraw()
             self.select_array(array_id)
 
@@ -975,16 +1012,9 @@ class SjobsApp(App):
         self.focus_first_table()
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected):
-        """Enter (or a click on the highlighted row) expands an array job or
-        opens the details."""
-        job = self.selected_job(event.data_table)
-        if job is not None and job.get("_tasks"):
-            self.action_toggle_array()
-        else:
-            self.show_details(job)
-
-    def action_details(self):
-        self.show_details(self.selected_job())
+        """Enter (or a click on the highlighted row) opens the details.
+        Space expands and folds array jobs."""
+        self.show_details(self.selected_job(event.data_table))
 
     def show_details(self, job):
         if job is not None:

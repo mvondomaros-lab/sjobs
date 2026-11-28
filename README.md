@@ -81,7 +81,7 @@ kept. It needs a terminal.
 | Key | Action |
 |---|---|
 | `↑` `↓`, `1` `2` `3` | move through the jobs (across tables), jump to running / pending / finished |
-| `Enter`, `d` | details of the selected job (`Enter` on an array row shows its tasks) |
+| `Enter` | details of the selected job |
 | `Space` | expand or fold the tasks of an array job |
 | `l` | the end of the selected job's output file (`e` switches to errors) |
 | `/`, `Esc` | filter by job ID, name, user, path, partition or reason; clear |
