@@ -103,6 +103,7 @@ The footer lists the keys used most; `?` lists all of them.
 | `y` | copy the selected job's ID |
 | `/`, `Esc` | filter by job ID, name, user, path, partition or reason; clear (after closing the details) |
 | `c` | cancel the selected job with `scancel`, after asking `y`/`n` |
+| `x` | clear the finished jobs from the list |
 | `a` | switch between your jobs and all users' jobs |
 | `o` | choose optional columns |
 | `t` | tables one above the other, or as tabs |
@@ -135,11 +136,12 @@ What else the view does:
 - **Tabs** replace the stacked tables when they do not fit the window; once
   switched, they switch back only when the tables fit again, so a few new jobs
   do not flip the layout back and forth.
-- **Changes are announced**: when a job starts or ends between refreshes, a
-  notification names it (failures in red) and its row stands out for a few
-  seconds. With `desktop_notifications = true` in the config, sjobs also
-  asks the terminal for a desktop notification (OSC 9: iTerm2, Ghostty, WezTerm,
-  kitty and others).
+- **Changes stand out**: when a job starts or ends between refreshes, its row
+  stands out for a few seconds. With `desktop_notifications = true` in the
+  config, sjobs also asks the terminal for a desktop notification (OSC 9:
+  iTerm2, Ghostty, WezTerm, kitty and others).
+- **Clearing finished jobs**: `x` hides the jobs in the Finished table (for this
+  session); jobs that finish later still show up.
 
 Reading a log (`l`), checking a job (`h`) and cancelling (`c`) each run one
 extra command (`tail`, `stat` and `sstat`, or `scancel`) when you ask for them.

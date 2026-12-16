@@ -336,8 +336,41 @@ class ChangeTests(AppTestCase):
             ):
                 app.refresh_jobs()
                 await self.settle(app, pilot)
-            self.assertIn("1200 queued started", notify.call_args_list[0].args[0])
+            notify.assert_not_called()
             desktop.assert_called_once()
+            self.assertIn("1200 queued started", desktop.call_args.args[0])
+
+    async def test_changes_make_no_popups(self):
+        app = tui.SjobsApp()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.settle(app, pilot)
+            started = script_output(
+                SNAPSHOT.replace('"job_state": "PENDING"', '"job_state": "RUNNING"')
+            )
+            self.run_mock.return_value = ok(started)
+            with (
+                patch.object(app, "notify") as notify,
+                patch.object(app, "desktop_notify") as desktop,
+            ):
+                app.refresh_jobs()
+                await self.settle(app, pilot)
+            notify.assert_not_called()
+            desktop.assert_not_called()
+
+    async def test_x_clears_finished_jobs(self):
+        app = tui.SjobsApp()
+        async with app.run_test(size=SIZE) as pilot:
+            await self.settle(app, pilot)
+            before = self.row_counts(app)
+            self.assertTrue(before[2])
+            await pilot.press("x")
+            await self.settle(app, pilot)
+            after = self.row_counts(app)
+            self.assertEqual(after[2], 0)
+            self.assertEqual(after[:2], before[:2])
+            app.refresh_jobs()
+            await self.settle(app, pilot)
+            self.assertEqual(self.row_counts(app)[2], 0)
 
     async def test_short_windows_switch_to_tabs(self):
         app = tui.SjobsApp()

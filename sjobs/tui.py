@@ -802,6 +802,7 @@ class SjobsApp(App):
         Binding("question_mark", "help", "Help"),
         Binding("q", "quit", "Quit"),
         Binding("ctrl+c", "quit", "Quit", show=False, priority=True),
+        Binding("x", "clear_finished", "Clear finished"),
         Binding("y", "copy_id", "Copy ID", show=False),
         Binding("escape", "escape", "Close details, clear filter", show=False),
         Binding("o", "columns", "Columns", show=False),
@@ -825,6 +826,7 @@ class SjobsApp(App):
         ("/", "filter by ID, name, user, path, partition or reason"),
         ("Esc", "close the details, clear the filter, close a window"),
         ("c", "cancel the selected job (asks first)"),
+        ("x", "clear the finished jobs from the list"),
         ("a", "your jobs or all users' jobs"),
         ("o", "choose optional columns"),
         ("t", "tables one above the other, or as tabs"),
@@ -868,6 +870,8 @@ class SjobsApp(App):
         self.expanded_users = None
         # Jobs that ended and left squeue while sjobs ran, by job key.
         self.history = {}
+        # Finished jobs hidden with x, by job_key, for the rest of the session.
+        self.cleared = set()
         self.started_at = time.time()
         # Start of the sacct history (history_hours), once it has arrived.
         self.history_since = None
@@ -1108,28 +1112,18 @@ class SjobsApp(App):
         if keys:
             self.set_timer(CHANGED_SECONDS + 0.1, self.redraw)
 
-    def announce(self, changes, limit=3):
-        """Tell the user which jobs started or ended since the last refresh."""
-        messages = [
-            (sjobs.describe_change(job, event), severity)
-            for job, event, severity in changes
-        ]
-        for message, severity in messages[:limit]:
-            self.notify(
-                message,
-                severity="error" if severity == "error" else "information",
-                timeout=10,
-                markup=False,
-            )
-        if len(messages) > limit:
-            self.notify(f"and {len(messages) - limit} more jobs changed", timeout=10)
-        if messages and self.config.get("desktop_notifications"):
-            text = (
-                messages[0][0]
-                if len(messages) == 1
-                else (f"{len(messages)} jobs changed: {messages[0][0]}, …")
-            )
-            self.desktop_notify(text)
+    def announce(self, changes):
+        """With `desktop_notifications`, name the jobs that started or ended.
+        There are no in-app popups: changed rows stand out instead."""
+        if not changes or not self.config.get("desktop_notifications"):
+            return
+        messages = [sjobs.describe_change(job, event) for job, event, _ in changes]
+        text = (
+            messages[0]
+            if len(messages) == 1
+            else f"{len(messages)} jobs changed: {messages[0]}, …"
+        )
+        self.desktop_notify(text)
 
     def desktop_notify(self, text):
         """A desktop notification through the terminal (OSC 9), where supported."""
@@ -1141,11 +1135,23 @@ class SjobsApp(App):
     # Drawing ------------------------------------------------------------------
 
     def all_jobs(self):
-        """squeue's jobs plus finished ones it has forgotten."""
+        """squeue's jobs plus finished ones it has forgotten, without the
+        finished ones cleared with x."""
         jobs = list(self.snapshot["jobs"]) if self.snapshot else []
         present = {sjobs.job_key(job) for job in jobs}
         jobs += [job for key, job in self.history.items() if key not in present]
-        return jobs
+        return [job for job in jobs if sjobs.job_key(job) not in self.cleared]
+
+    def action_clear_finished(self):
+        finished = [
+            sjobs.job_key(job)
+            for job in self.all_jobs()
+            if sjobs.classify_job(job) == "OTHER"
+        ]
+        self.cleared.update(finished)
+        for key in finished:
+            self.history.pop(key, None)
+        self.redraw()
 
     def visible_jobs(self, jobs):
         if self.filter_text:
@@ -1535,7 +1541,8 @@ class SjobsApp(App):
         for job in jobs:
             key = sjobs.job_key(job)
             # What sjobs saw itself is newer than the accounting record.
-            if key not in present and key not in self.history:
+            known = key in self.history or key in self.cleared
+            if key not in present and not known:
                 self.history[key] = job
         self.trim_history()
         self.history_since = time.time() - hours * 3600
